@@ -22,7 +22,7 @@ git clone https://github.com/tsymiar/MyAutomatic.git
 | 🎮 [QtGames](#qtgames) | `Qt` 5/6 Widgets + `SDL2` + `OpenGL` | one desktop app: a flappy-triangle OpenGL scene, the _Echo Resonance_ puzzle game, and optional WPS embedding |
 | 🪟 [WinNTKline](#winntkline) | `C#` / `WPF` / `MFC` / `C++` (**Windows**) | K-line desktop apps and their utility libs; its solution also builds several `LinxSrvc` and `QtGames` projects |
 | 🛒 Market | prebuilt `.exe` | demo binaries kept as built (`MarketClient.exe`, `vcredist_x86.exe` + the matching debug CRT) |
-| 🧰 toolset | Shell / Python | standalone helpers — `similary.py` (comparison backend, symlinked into the VSCode extension as `similarity.py`), `matkline.py` (draws K-line figures), `mdprint.py`, `openwebui.sh`, plus cache (`clcache.sh`) / git (`gitfast.sh`) helpers |
+| 🧰 toolset | Shell / Python | standalone helpers — `similary.py` (comparison backend, symlinked into the VSCode extension as `similarity.py`), `matkline.py` (multi-source K-line chart — Sina / Eastmoney / Frankfurter USDX quotes, period resampling, candle chart with indicators + crosshair, quote dialog, PNG export), `printmd.py`, `openwebui.sh`, plus cache (`clcache.sh`) / git (`gitfast.sh`) helpers |
 
 Windows-only helpers live at the root: `choose.bat` / `choose.ps1` set the dependency environment variables interactively (`BOOST`, `CEFDIR`, `QTDIR`, `OPENCV`, `OPENSSL`, `ZLIB`, `libPNG`, `SDL2`, …), `clean.bat` deletes every artifact directory, and `MyAutomatic.vbs` / `MyAutomatic.lnk` open `WinNTKline/WinNTKline.sln`.
 
@@ -68,7 +68,7 @@ button to view the rendered page:
 
 * **IM.exe | client.exe**
 
-    [_`IM.exe`_](https://raw.githubusercontent.com/tsymiar/MyAutomatic/auto-dev/LinxSrvc/IM/IM.cc) is an `instant-messaging` chat room demo: register, login, send commands, and exchange _a small number_ of messages. It forks a child per connection, listens on `argv[1]` (default `8877`), and `-m` / `-x` print / reset the shared-memory online table.
+    [_`IM.exe`_](https://raw.githubusercontent.com/tsymiar/MyAutomatic/auto-dev/LinxSrvc/IM/IM.cc) is an `instant-messaging` chat room demo: register, login, send commands, and exchange _a small number_ of messages. It forks a child per connection, listens on `argv[1]` (default `8877`), and `-m` / `-x` print / reset the shared-memory online table; per-connection state is `thread_local`, and defining `THREAD_PER_CONN` swaps the fork-per-connection model for one pthread per connection (capped at `THREAD_NUM` 8).
 
     _client.exe_ is the chat-room peer with its own menus. Its sources live outside this folder (`WinNTKline/KlineUtil/IM/client.cc` and `WinNTKline/IMclient/imclient.cpp`), so it only builds when that sibling project is checked out too.
 
@@ -123,7 +123,7 @@ button to view the rendered page:
 | mes909 | `ME909S-821`, a Huawei `LTE 4G` module |
 | pipefifo | `pipe` / `fifo` samples |
 | dirtyhack | the classic DirtyCOW write-up in code form |
-| test_phm2f | tiny test showing `phy_mem.ko` usage |
+| test_phm2f | tiny test showing `phy_mem.ko` usage (its ioctls now require `CAP_SYS_ADMIN` — run as root) |
 | VideoCapture | video capture with **v4l2** (Linux only) |
 | imgfilesnap | snapshot grabber (Linux only) |
 
@@ -145,10 +145,10 @@ Plus three loadable modules — `chsdev.ko`, `virtexdrv.ko` (same namesake dirs)
 
 | Project | What it is | How to build / run |
 | :-- | :-- | :-- |
-| [Mac/Transfer](LinxSrvc/Mac/Transfer/README.md) | macOS `SwiftUI` client over a C++17 `FTF` transfer engine (`Sources/FileTransferCore`), one 64-byte big-endian header, port `8800`, transfer history tab | needs macOS 13 + Swift 5.9: `./build_app.sh` produces `FileTransferMac.app` (plain `swift build` also works) |
+| [Mac/Transfer](LinxSrvc/Mac/Transfer/README.md) | macOS `SwiftUI` client over a C++17 `FTF` transfer engine (`Sources/FileTransferCore`), one 64-byte big-endian header, port `8800`; plus a `KCP`-over-UDP LAN chat stack (UDP discovery `39000` / chat `39001`, text & compressed-image bubbles with ACK-retry, peer-capped sessions, truncated packets dropped) — the same protocol is implemented by the Android `Device2Device` client (`app/src/main/cpp/socket/LanMessenger`), so phone ↔ Mac chat directly; tabs: Server / Client / Chat / History | needs macOS 13 + Swift 5.9: `./build_app.sh` produces `FileTransferMac.app` (plain `swift build` also works) |
 | cyber | `LoRA` fine-tuning pipeline (`PEFT`, 4-bit capable) over chat exports: `prepare_data.py` → `llm_train.py` → `inference.py`, plus `ollama_to_hf.py` conversion | `pip install -r LinxSrvc/cyber/requirements.txt`, then the scripts under `cyber/scripts` — see [its readme](LinxSrvc/cyber/readme.md) |
 | trade | single-file quantitative system (`dual_ma_strategy.py` + `strategy.yaml`): market feeds, CTP-style broker gateways, MA/RSI/MACD/ATR, risk control, Backtrader backtest, an optional TensorFlow LSTM predictor (falls back to a placeholder when absent), Greeks and a `Rich` dashboard | `pip install -r trade/requirements.txt`, then `python trade/dual_ma_strategy.py` |
-| vs-extension | VSCode "Files Comparison" extension (`src/extension.ts`), multi-select aware; the Python backend is symlinked in as `scripts/similarity.py` → `../../../toolset/similary.py` | `make.sh` inside the folder (also reachable via `make -C LinxSrvc/vs-extension`), packages `similarity-*.vsix` into _gen_ |
+| vs-extension | VSCode "Files Comparison" extension (`src/extension.ts`), multi-select aware, with folder pickers, last-pair reuse, a keybinding/icon and a 4-stat summary view; the Python backend is symlinked in as `scripts/similarity.py` → `../../../toolset/similary.py` | `make.sh` inside the folder (also reachable via `make -C LinxSrvc/vs-extension`), packages `similarity-*.vsix` into _gen_ |
 | pyex | the `sudoku` CPython C extension, built from `extend.c` + `sudoku.c` | `./make.sh` (PEP 668 aware `python -m build`), wheel into _gen_ |
 | test | `GoogleTest` + `lcov` harness, depends on `3rd/googletest` and the shared `LinxSrvc/include/Utils.h` | `./build.sh test` (or `./test.sh` inside the folder — it is not part of the top-level build) |
 | shell | ops helpers: `x64mk/` builds an amd64 APK under QEMU (`env.sh` is pure configuration, overridable by `env.local`), `expect/` automates logins and `shadowsocks.sh` bootstraps a proxy — both keep credentials as in-file placeholders, so keep them private, `blobs.sh` cleans up `.prototxt` files, `gitbase.sh` rewrites git history (token inside the URL), `cudaturch` installs PyTorch nightly, `del_mac_icon.sh` / `sign_gdb.sh` are macOS helpers (codesigning `gdb`), plus the Windows launchers `StartProcess.bat` / `RunsAutomaticly.vbs` | run each script directly |
@@ -162,7 +162,7 @@ One Qt Widgets desktop app ([_`QtGames`_](https://github.com/tsymiar/MyAutomatic
 | :-- | :-- |
 | `app/` | entry point and main window; `--flappy` renders the flappy-triangle scene, `--echo` opens _Echo Resonance_ (on by default in the qmake build), `--office` the WPS view (`CONFIG+=wps_support`) — mode flags are mutually exclusive (first one wins); no flag prints usage |
 | `engine/` | `OglMaterial` (the QGLWidget base) and `OglImgShow` for image rendering |
-| `echo_resonance/` | the narrative puzzle game — echo fragments, deduction board, mouse-wheel / `Esc` controls and its audio layer (falls back to visual cues without `Qt Multimedia`) |
+| `echo_resonance/` | the narrative puzzle game — echo fragments, deduction board, `AudioScene` chapter recap, spectrum-fingerprint & silence-tendency meters, floating morse text, mouse-wheel / `Esc` controls and its audio layer (falls back to visual cues without `Qt Multimedia`) |
 | `office/` | WPS embedding UI, compiled only when the WPS SDK is available |
 | `wpsapi/`, `third_party/wps_sdk/` | vendored Kingsoft WPS headers used by `office/` |
 | `resources/` | icons and `.ui` resources |

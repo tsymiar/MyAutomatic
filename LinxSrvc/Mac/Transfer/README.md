@@ -2,7 +2,7 @@
 TITLE: FileTransfer
 ---
 
-macOS 文件传输应用 —— 底层 C++ 协议引擎 + 上层 SwiftUI 界面。
+macOS 局域网传输应用 —— FTF 文件互传 + KCP 局域网聊天，底层 C++ 协议引擎 + 上层 SwiftUI 界面。
 
 - [架构](#架构)
 - [协议 (FTF)](#协议-ftf)
@@ -21,20 +21,27 @@ macOS 文件传输应用 —— 底层 C++ 协议引擎 + 上层 SwiftUI 界面�
                  ├───────────-──────────────┤
         C Bridge │  include/TransferBridge.h│  extern "C"
                  │  TransferBridge.cpp      │
+                 │  include/ChatBridge.h    │  extern "C"
+                 │  ChatBridge.cpp          │
                  ├─────-────────────────────┤
                  │  TransferEngine.h / .cpp │  POSIX socket
-                 │  include/CommLogger.h    │  FTF 协议
+                 │  include/CommLogger.h    │  FTF protocol
+                 │  Chat/LanMessenger       │  KCP over UDP
+                 │  Chat/KcpSocket (+ikcp)  │  LAN chat
                  └────────────────-─────────┘
 ```
 
 | 层 | 文件 | 职责 |
 |----|------|------|
 | **引擎** | `TransferEngine` | POSIX socket 服务器/客户端，FTF 协议编解码，多客户端并发接收 |
+| **聊天引擎** | `LanMessenger` / `KcpSocket`（`Chat/`，内嵌 ikcp） | UDP 广播发现 + KCP 可靠消息：信标收发、分片重组、ACK/超时重发；单 socket 0.0.0.0，每对端一个 KCP 会话 |
 | **桥接** | `TransferBridge` | C API，封装 C++ 类为 `FT_Handle`，回调带 `void*` |
-| **封装** | `TransferCore`（`+Engine` / `+Sending` / `+Callbacks` / `+Discovery`） | `@MainActor` 类，按职责拆成多个扩展文件；通过 `Unmanaged` 把 Swift 实例传给 C 回调 |
+| **聊天桥接** | `ChatBridge`（`include/ChatBridge.h`） | C API `ft_chat_*`，事件以 3 字符动词（`PCL`/`MLN`/`MRT`…）经单一 sink 推给 Swift |
+| **封装** | `TransferCore`（`+Engine` / `+Sending` / `+Callbacks` / `+Discovery` / `+Chat`） | `@MainActor` 类，按职责拆成多个扩展文件；通过 `Unmanaged` 把 Swift 实例传给 C 回调 |
 | **发现** | `TransferCore+Discovery` | 客户端监听 UDP 信标，维护 `discoveredServers`（服务端广播由引擎在 `startFtfServer` 时自动启停，开关改动即时生效） |
-| **界面** | `ContentView` | 三标签页：Server / Client / History，拖放文件，进度条 |
-| **模型** | `TransferModels` | `TransferTask`（传输状态机）、`ReceivedFile`、`DiscoveredServer`、`RoleStatus`（Server/Client 双角色状态文本）|
+| **聊天** | `TransferCore+Chat` | 聊天生命周期、事件解析与气泡状态机（发送/送达/失败/重试）、图片压缩到 256KB base64 上限 |
+| **界面** | `ContentView` | 四标签页：Server / Client / Chat / History，拖放文件，进度条 |
+| **模型** | `TransferModels` / `ChatModels` | `TransferTask`（传输状态机）、`ReceivedFile`、`DiscoveredServer`、`RoleStatus`（Server/Client 双角色状态文本）；`ChatPeer`、`ChatMessage`（气泡）、`ChatEvent`（动词解析） |
 | **工具** | `UtilityExtensions` | `formatBytes()`、`timeFormatter` |
 
 ## 协议 (FTF)
@@ -63,6 +70,30 @@ macOS 文件传输应用 —— 底层 C++ 协议引擎 + 上层 SwiftUI 界面�
 信标格式（以 `\n` 结尾）：`FTF-DISCOVER <版本> <TCP端口>`。
 监听方用来源 IP 加载荷端口连接，如 `FTF-DISCOVER 1 8800`。
 Android 端 JNI 需用同一格式，改动须同步两端。
+
+### LAN 聊天（KCP over UDP）
+
+独立的 UDP 聊天栈，与 FTF 文件传输互不依赖：发现端口 `39000`，
+聊天端口 `39001`（Chat 页右侧控制栏可改，改动须重启聊天生效）。
+
+- 发现：每 1s 向发现端点广播信标（起点连发 3 条抗丢），
+  `WAN|selfId|device|chatPort`；收到陌生对端后单播回 `WRP|...`。
+  45s 没再收到即剔除；端点默认 `255.255.255.255` 广播，可填组播/单播地址。
+- 消息：KCP（vendored [skywind3000/kcp](https://github.com/skywind3000/kcp)）
+  提供 ARQ 可靠性，单 socket 服务所有对端，每「地址+conv」一个会话。
+  整条 ≤32 KB：`WMS|type|id|device|ip|port|selfId|body`
+  （type `C`=聊天需 ACK，`A`=ACK 本身不再被确认）；更大走分片
+  `WFR|type|id|seq|total|device|ip|port|selfId|chunk`（≤64 片，30s 组装超时）。
+- 可靠性：等 ACK 3s（图片 15s），失败后隔 1.5s 重发，最多 3 次；
+  `ip:id` 去重防重发后重复显示。失败的气泡可在原地重试或放弃。
+- 图片：JPEG base64 ≤256 KB，Swift 侧用 ImageIO 按
+  边长 1024/800/640/480 × 质量 0.8~0.5 网格逐级压缩，取首个落入上限的结果
+  （HEIC/PNG 等一律转 JPEG，全部超限则发送失败）。
+- 事件（C 桥 → Swift，非线上格式）：Peer `PCL`/`PAD`/`PDL`（清空/加入/移除），
+  消息 `MLN`/`MST`/`MSI`/`MDV`/`MUD`/`MSF`/`MRT`/`MRI`
+  （监听就绪/发送文本/发送图片/送达/未达/收到文本/收到图片）。
+  Android 端（Device2Device 的 `app/src/main/cpp/socket/LanMessenger`）实现同一套
+  动词与常量，手机 ↔ Mac 可直接互聊；改线上格式须同步两端。
 
 ### 测试（命令行）
 
@@ -108,6 +139,7 @@ swift build -c release   # 只编译
 > Linux 上**无法**编译 SwiftUI 目标（缺 SwiftUI / AppKit / Combine），但 C++ 引擎可完整编译链接：
 > `./build_app.sh test` 产出 `.build/test/transfer`（`serve` / `send` / `pull` / `del`
 > 子命令，`serve` 是默认值可省略），可直接与 Device2Device 手机端互传做对端测试。
+> CLI 不包含聊天子命令，KCP 聊天目前只在 macOS App 中使用。
 
 ## 使用
 
@@ -131,6 +163,16 @@ swift build -c release   # 只编译
 传输中的文件可点击 `Cancel` 中止，残留的半截文件会在对端自动删除；
 History 页右键未完成任务行 → `Delete` 单条删除（传输中的行须对端离线），整页清理用 `Clear`。
 
+### 聊天
+
+1. 切换到 **Chat** 标签页，点击 **Start**（状态变为 Listening，头部显示 `udp/<端口>`）
+2. 左侧 Peers 列表出现对端后点击选中
+3. 输入框打字回车发送，或把图片拖到聊天区（自动压缩为 ≤256KB 的 JPEG）
+4. 气泡状态：发送中 → 送达 / 失败；失败的可点击重试或放弃
+5. 在别的标签页收到消息时：默认自动跳到 Chat 页（可关，改为系统通知，
+   通知正文可隐藏为 "sent a message"），点通知也会打开 Chat 页
+6. `Refresh` 立即广播并重推对端表，`Clear` 清空聊天记录
+
 ### 文件写入位置
 
 接收到的文件保存到 `~/Downloads/FileTransfer/`（默认，持久化于 UserDefaults）。文件名保持原名，
@@ -143,6 +185,7 @@ History 页右键未完成任务行 → `Delete` 单条删除（传输中的行�
 | 入口 | 内容 |
 |------|------|
 | Server 页齿轮 popover | 指数退避开关、`LAN 广播开关`、**Discovery IP / UDP**（信标收发端点）、文件保存路径 |
+| Chat 页右侧控制栏 | 设备名 **Name**、聊天端口（默认 `39001`）、发现端口（默认 `39000`）、**Discovery addr**（默认 `255.255.255.255` 广播）、新消息自动跳 Chat 页开关、通知隐藏正文开关；端口/地址改动须重启聊天生效，全部持久化 |
 | Client 面板（未连接时） | **局域网发现开关**（Start/Stop listening）+ 发现的设备列表，点击即连接 |
 | ⌘, 设置窗口 | 默认端口（预填 Server/Client 端口字段，改动即时生效，默认 `8800`）、是否显示日志控制台（默认开） |
 
@@ -150,6 +193,7 @@ History 页右键未完成任务行 → `Delete` 单条删除（传输中的行�
 
 局域网传输需要 **本地网络（Local Network）** 权限：`localhost` 不受限，但访问 `192.168.x.x`
 未授权时 `connect()` 会直接返回 `EHOSTUNREACH`（*No route to host*）。
+聊天（UDP `39000`/`39001` 广播与收发）同样受此权限约束。
 
 - `Info.plist` 已声明 `NSLocalNetworkUsageDescription`（由 `build_app.sh` 生成），
   首次连接时系统会弹窗，**两端都要允许**；

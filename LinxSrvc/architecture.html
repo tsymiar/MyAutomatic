@@ -198,7 +198,7 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 <div class="rw">
 <div class="ag"><div class="al">IM.cc — 聊天服务器</div><div class="ao">
 <div class="n s1"><div class="lb">守护化</div><div class="ln">umask 077 → inst_mssg() 主循环；setsid / chdir / 在循环返回后</div></div>
-<div class="n s1"><div class="lb">fork-per-conn</div><div class="ln">accept → fork → monitor()</div></div>
+<div class="n s1"><div class="lb">fork-per-conn</div><div class="ln">accept → fork → monitor()（THREAD_PER_CONN 则换 pthread）</div></div>
 <div class="n x1"><div class="lb">SysV shm IPC</div><div class="ln">IPC_KEY 0x520607</div></div>
 <div class="n y1"><div class="lb">控制台线程</div><div class="ln">quit / kick / cls</div></div>
 <div class="n e1"><div class="lb">端口 argv[1]，默认 8877</div></div>
@@ -229,7 +229,7 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 </div>
 </div></div>
 <table class="cols-fit" style="margin-top:.6rem"><thead><tr><th>特性</th><th>实现（代码实测）</th></tr></thead><tbody>
-<tr><td>进程模型</td><td>IM.cc 主进程 accept + 每连接 <code>fork()</code>；<code>prctl(PR_SET_NAME,"inst_mssg")</code></td></tr>
+<tr><td>进程模型</td><td>IM.cc 主进程 accept + 每连接 <code>fork()</code>（定义 <code>THREAD_PER_CONN</code> 则每连接一个 pthread，上限 <code>THREAD_NUM 8</code>）；连接状态 <code>g_usrMsg</code> 为 <code>thread_local</code>，连接间不再共享；<code>prctl(PR_SET_NAME,"inst_mssg")</code></td></tr>
 <tr><td>并发 / IPC</td><td>System V 共享内存在线表（<code>IPC_KEY 0x520607</code>），<code>select()</code> 做 socket 就绪探活，<code>set_n_get_mem</code> 带长度夹紧</td></tr>
 <tr><td>KaiSocket 传输</td><td>52B 定长头 + 变长负载，<code>ssid = PORT&lt;&lt;16 | socket&lt;&lt;8 | IP</code>；Linux 走 <code>USE_EPOLL</code>，其它平台退化为阻塞 accept + select/sleep</td></tr>
 <tr><td>运维参数</td><td><code>./IM.exe -m</code> 打印共享内存在线表，<code>./IM.exe -x</code> 清空在线表（与端口参数位冲突）</td></tr>
@@ -455,13 +455,16 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 </div></section>
 
 <section id="mc"><div class="ct">
-<div class="st"><h2>📦 Mac/Transfer — macOS SwiftUI + C++17 FTF 文件传输</h2><span class="tg">Swift 5.9 / C++17 / POSIX / UDP 信标</span></div>
+<div class="st"><h2>📦 Mac/Transfer — macOS SwiftUI + C++17 FTF 文件传输 + KCP 局域网聊天</h2><span class="tg">Swift 5.9 / C++17 / POSIX / UDP 信标 / KCP over UDP</span></div>
 <div class="cd"><div class="cd2">
 <div style="text-align:center;margin-bottom:.3rem"><div class="n g1" style="width:auto;padding:.3rem .8rem"><div class="lb" style="font-size:.68rem">SwiftPM 双 target：FileTransferCore（C++17 静态库 + C 桥）→ FileTransferMac（SwiftUI App）</div><div class="ln">链接分离的关键：Swift 侧只见 C ABI（FT_Handle + 回调 + void* userData）；Linux 只能跑引擎与 CLI 测试</div></div></div>
 <div class="rw">
 <div class="ag"><div class="al">C++ 引擎 FileTransferCore</div><div class="ao">
-<div class="n s1"><div class="lb">TransferEngine.cpp</div><div class="ln">1838 行：push/pull 收发 + 并发会话</div></div>
-<div class="n i1"><div class="lb">TransferBridge.cpp</div><div class="ln">extern "C" 门面 222 行</div></div>
+<div class="n s1"><div class="lb">TransferEngine.cpp</div><div class="ln">push/pull 收发 + 并发会话</div></div>
+<div class="n i1"><div class="lb">TransferBridge.cpp</div><div class="ln">extern "C" 门面</div></div>
+<div class="n m1"><div class="lb">Chat/LanMessenger.cpp</div><div class="ln">发现/分片/ACK 重发</div></div>
+<div class="n m1"><div class="lb">Chat/KcpSocket.cpp (+ikcp)</div><div class="ln">vendored KCP，每对端一会话（上限 64，短包丢弃）</div></div>
+<div class="n i1"><div class="lb">ChatBridge.cpp</div><div class="ln">extern "C" 门面：ft_chat_*</div></div>
 <div class="n z1"><div class="lb">CommLogger.h</div><div class="ln">任意线程日志 → Swift 控制台</div></div>
 <div class="n z1"><div class="lb">broadcastLoop / discoveryLoop</div><div class="ln">UDP 信标收发各一后台线程</div></div>
 </div></div>
@@ -472,6 +475,12 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 <div class="n e1"><div class="lb">MAX_CHUNK_SIZE 256KB</div><div class="ln">MAX_FILE_NAME_LEN 1024</div></div>
 <div class="n e1"><div class="lb">TCP 8800 / UDP 8801</div><div class="ln">信标 3s；超时 3s / 5s / 5s / 30s</div></div>
 </div></div>
+<div class="ag"><div class="al">聊天协议（KCP/UDP）</div><div class="ao">
+<div class="n x1"><div class="lb">UDP 39000 发现 / 39001 聊天</div><div class="ln">信标 1s（起点连发 3 条），45s 剔除</div></div>
+<div class="n x1"><div class="lb">WAN / WRP</div><div class="ln">广播通告 / 单播回复 selfId|device|port</div></div>
+<div class="n x1"><div class="lb">WMS / WFR</div><div class="ln">整条 ≤32KB / 分片 ≤64 片 30s 重组</div></div>
+<div class="n x1"><div class="lb">ACK 3s（图 15s）重试 3 次</div><div class="ln">ip:id 去重；图片 base64 ≤256KB</div></div>
+</div></div>
 <div class="ag"><div class="al">传输模式</div><div class="ao">
 <div class="n m1"><div class="lb">push：ft_send_file</div><div class="ln">分片 ≤256KB 顺序发送</div></div>
 <div class="n m1"><div class="lb">pull：ft_request_file</div><div class="ln">对端只取 savePath 下同名普通文件</div></div>
@@ -479,16 +488,18 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 <div class="n r1"><div class="lb">取消 / 删残留</div><div class="ln">分片边界生效，CMD 6 清对端半截</div></div>
 </div></div>
 <div class="ag"><div class="al">SwiftUI 界面</div><div class="ao">
-<div class="n m1"><div class="lb">ContentView</div><div class="ln">分段 Picker 三页：Server/Client/History</div></div>
+<div class="n m1"><div class="lb">ContentView</div><div class="ln">分段 Picker 四页：Server/Client/Chat/History</div></div>
 <div class="n m1"><div class="lb">ServerView</div><div class="ln">监听/停止 + 齿轮设置 + LAN 徽标</div></div>
 <div class="n m1"><div class="lb">ClientView</div><div class="ln">设备列表 + 拖拽/选择 + Pull from Peer</div></div>
+<div class="n m1"><div class="lb">ChatView（+3 扩展文件）</div><div class="ln">气泡 / 控制栏 / 图片预览按职责分文件</div></div>
 <div class="n m1"><div class="lb">HistoryViews</div><div class="ln">传输历史 + 日志控制台</div></div>
 </div></div>
 <div class="ag"><div class="al">Swift 状态层（@MainActor）</div><div class="ao">
-<div class="n i1"><div class="lb">TransferCore.swift</div><div class="ln">238 行：状态中心 / UserDefaults</div></div>
-<div class="n i1"><div class="lb">+Engine 201 / +Sending 210</div><div class="ln">引擎生命周期 / 发送与拉取</div></div>
-<div class="n i1"><div class="lb">+Callbacks 157 / +Discovery 100</div><div class="ln">C 回调编组 / 信标监听</div></div>
-<div class="n z1"><div class="lb">TransferModels / UtilityExtensions</div><div class="ln">TransferTask、ReceivedFile、DiscoveredServer</div></div>
+<div class="n i1"><div class="lb">TransferCore.swift</div><div class="ln">状态中心 / UserDefaults</div></div>
+<div class="n i1"><div class="lb">+Engine / +Sending</div><div class="ln">引擎生命周期 / 发送与拉取</div></div>
+<div class="n i1"><div class="lb">+Callbacks / +Discovery</div><div class="ln">C 回调编组 / 信标监听</div></div>
+<div class="n i1"><div class="lb">+Chat</div><div class="ln">聊天生命周期 / 气泡状态机 / 图片压缩</div></div>
+<div class="n z1"><div class="lb">TransferModels / ChatModels</div><div class="ln">TransferTask、DiscoveredServer；ChatPeer、ChatEvent 动词解析</div></div>
 </div></div>
 <div class="ag"><div class="al">构建 / 分发</div><div class="ao">
 <div class="n y1"><div class="lb">build_app.sh</div><div class="ln">app / test / auto / clean</div></div>
@@ -507,18 +518,27 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 <div class="dx">↓</div>
 <div class="fd" style="background:rgba(249,115,22,.06)"><div class="dm">4</div><div><div class="lb" style="font-size:.6rem">CMD 4 完成（回传真实落盘路径）/ CMD 5 取消 → CMD 6 让对端删掉半截文件；日志与结果进 History 页</div></div></div>
 </div>
+<div class="dv"></div>
+<div class="fc">
+<div class="fd" style="background:rgba(139,92,246,.06)"><div class="dm">C1</div><div><div class="lb" style="font-size:.6rem">聊天与文件传输互不依赖：Chat 页 Start 后，UDP 39000 每 1s 广播 <code>WAN|selfId|device|chatPort</code>（起点连发 3 条抗 WiFi 丢包），对端回单播 <code>WRP|...</code>，Swift 侧经 PCL/PAD/PDL 事件维护 Peers 列表，45s 不在线剔除</div></div></div>
+<div class="dx">↓</div>
+<div class="fd" style="background:rgba(59,130,246,.06)"><div class="dm">C2</div><div><div class="lb" style="font-size:.6rem">选中对端发消息：KCP（vendored ikcp）保证可靠，单 socket 0.0.0.0:39001 每对端一个「地址+conv」会话；≤32KB 整条 WMS，更大 WFR 分片（≤64 片、30s 重组超时），发送端等 ACK 3s（图片 15s）失败重发 3 次，ip:id 去重防重复显示</div></div></div>
+<div class="dx">↓</div>
+<div class="fd" style="background:rgba(16,185,129,.06)"><div class="dm">C3</div><div><div class="lb" style="font-size:.6rem">Swift 侧 MST/MSI 创建气泡（期待 FIFO 恢复绑定）、MDV/MUD/MSF 更新送达状态，失败可原地重试/放弃；图片由 ImageIO 压到 256KB base64 内；别的标签页收到消息时按偏好自动跳 Chat 页或发 macOS 通知</div></div></div>
+</div>
 </div></div>
 <table class="cols-fit" style="margin-top:.6rem"><thead><tr><th>特性</th><th>实现（代码实测）</th></tr></thead><tbody>
-<tr><td>工程结构</td><td><code>Package.swift</code>（swift-tools 5.9，macOS 13+）：<code>FileTransferCore</code>(C++17, libc++) 被 <code>FileTransferMac</code> 依赖；引擎 <code>TransferEngine.cpp</code> 1838 行 + 桥接 222 行</td></tr>
-<tr><td>桥接方式</td><td><code>include/TransferBridge.h</code> 提供 <code>extern "C"</code> 接口（<code>ft_create/ft_start_server/ft_send_file/ft_request_file/ft_cancel_transfer/ft_delete_file/ft_start_discovery…</code>），Swift 用 <code>Unmanaged</code> 传 self 作回调 userData；回调线程不定，Swift 侧用 <code>DispatchQueue.main</code> / <code>Task { @MainActor in … }</code> 编组</td></tr>
+<tr><td>工程结构</td><td><code>Package.swift</code>（swift-tools 5.9，macOS 13+）：<code>FileTransferCore</code>(C++17, libc++) 被 <code>FileTransferMac</code> 依赖；C++ 引擎 + extern "C" 桥接 + <code>Chat/</code> 聊天栈</td></tr>
+<tr><td>桥接方式</td><td><code>include/TransferBridge.h</code> 提供 <code>extern "C"</code> 接口（<code>ft_create/ft_start_server/ft_send_file/ft_request_file/ft_cancel_transfer/ft_delete_file/ft_start_discovery…</code>），Swift 用 <code>Unmanaged</code> 传 self 作回调 userData；回调线程不定，Swift 侧用 <code>DispatchQueue.main</code> / <code>Task { @MainActor in … }</code> 编组；聊天走 <code>include/ChatBridge.h</code>（<code>ft_chat_start/stop/send_text/send_image/refresh</code>，单一事件 sink 以 3 字符动词推事件）</td></tr>
 <tr><td>传输模式</td><td>push（<code>ft_send_file</code>，连接后分片发送）、pull（<code>ft_request_file</code>，对端只在自身 savePath 找同名普通文件，缺失回 <code>-5</code>）、服务端并发代发；同一连接上 push/pull 互斥</td></tr>
 <tr><td>局域网发现</td><td>服务端 <code>broadcastLoop</code> 每 3s 发送 UDP 信标（默认开，Server 页齿轮可即时开关），客户端 <code>ft_start_discovery</code> 监听同一端点解析对端 IP:端口；<code>ft_set_discovery_endpoint</code> 配置地址与 UDP 端口（空 IP = 广播，224.x–239.x = 组播并自动入组，TTL 32），Server 页齿轮内持久化设置，改动即重启收发两端；<code>ft_set_interface</code> 可把广播/监听绑到指定网卡（en0/eth0/wlan0），载荷格式改动需同步 Android 端</td></tr>
+<tr><td>LAN 聊天</td><td><code>Chat/LanMessenger</code>：UDP 39000 每 1s 广播 <code>WAN|selfId|device|chatPort</code> 通告 + 单播 <code>WRP</code> 回复（45s 剔除，端点可广播/组播/单播）；<code>KcpSocket</code>（vendored ikcp，单 socket 0.0.0.0:39001 每对端一会话，60s 空闲回收）承载 <code>WMS</code> 整条（≤32KB）/ <code>WFR</code> 分片（≤64 片）消息，ACK 3s（图片 15s）、失败 1.5s 后重发至多 3 次、<code>ip:id</code> 去重；会话表上限 64（满则淘汰最久不活跃）且 &lt;24B 截断包不建会话，<code>ft_chat_stop</code> 从工作线程回调时转交 reaper 线程回收（自 join 死锁已修）；Swift <code>+Chat</code> 维护气泡状态机（发送/送达/失败/原地重试），图片 ImageIO 压缩至 256KB base64 上限；新消息可自动跳 Chat 页或 macOS 通知（可隐藏正文），设置均在 Chat 页控制栏且持久化；Device2Device Android 端（<code>app/src/main/cpp/socket/LanMessenger</code>）实现同一套动词与常量，手机 ↔ Mac 可直接互聊；CLI 测试不含聊天</td></tr>
 <tr><td>设备快照</td><td><code>ClientSessionMgr</code> 保留最近连接记录（<code>online</code> 标记 + 最近时间 + 正在接收的文件名与进度），<code>ft_get_clients</code> 按最近连接倒序写 <code>FT_ClientInfo</code>，短连接断开后设备不会从列表消失</td></tr>
 <tr><td>健壮性</td><td>文件名长度上限 1024 + 路径穿越过滤 + 同名追加 -1/-2；空文件支持（用 <code>event</code> 标记接受）；SO_SNDTIMEO + sendAll 超时不忙等；接收端 accept 后 <code>recv(MSG_PEEK)</code> 探测「到达即死」连接；每次传输独立取消标志（<code>weak_ptr</code> 不延寿）；进度回调以 <code>shared_ptr</code> 快照避免替换/析构竞争</td></tr>
 <tr><td>可选项</td><td>指数退避开关（默认关=3×20ms 快判死，开=≤16 次翻倍约 655s）、保存路径、默认端口、日志控制台显示，均 UserDefaults 持久化；改保存路径对后续传输立即生效（引擎每次落盘前重读）</td></tr>
 <tr><td>本机限制</td><td><b>Linux 无法构建 SwiftUI 部分</b>（无 SwiftUI/AppKit/Combine）；<code>./build_app.sh test</code> 可产出 CLI 驱动 <code>.build/test/transfer</code>（<code>serve/send/pull/del/discover</code>），直接与 Device2Device 手机端对传；Swift 层只能 <code>swiftc -typecheck</code> + 手写 modulemap 顶替</td></tr>
 </tbody></table>
-<div class="tags" style="margin-top:.4rem"><span class="t tk">SwiftUI</span><span class="t tp">Combine</span><span class="t tb">C++17</span><span class="t to">C ABI 桥接</span><span class="t tc">POSIX socket</span><span class="t ty">大端序协议</span><span class="t tg2">UDP 信标</span><span class="t m1">push + pull</span><span class="t tr">ENOTCONN/退避</span></div>
+<div class="tags" style="margin-top:.4rem"><span class="t tk">SwiftUI</span><span class="t tp">Combine</span><span class="t tb">C++17</span><span class="t to">C ABI 桥接</span><span class="t tc">POSIX socket</span><span class="t ty">大端序协议</span><span class="t tg2">UDP 信标</span><span class="t m1">push + pull</span><span class="t tk">KCP 聊天</span><span class="t tb">UDP 广播发现</span><span class="t tr">ENOTCONN/退避</span></div>
 </div></section>
 
 <section id="hd"><div class="ct">
@@ -546,6 +566,7 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 <div class="ag"><div class="al">phm2f/</div><div class="ao">
 <div class="n e1"><div class="lb">phy_mem.c</div><div class="ln">设备 phy_mem_drv</div></div>
 <div class="n y1"><div class="lb">IOCTL_MAGIC 0x12347379</div><div class="ln">5 组命令</div></div>
+<div class="n r1"><div class="lb">CAP_SYS_ADMIN</div><div class="ln">ioctl 全量门槛</div></div>
 <div class="n z1"><div class="lb">kref + per-file mutex</div><div class="ln">MAX_FILE_ID 256</div></div>
 </div></div>
 </div>
@@ -561,9 +582,9 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 </div></div>
 <table style="margin-top:.6rem"><thead><tr><th>目标</th><th>产出</th><th>说明</th></tr></thead><tbody>
 <tr><td>chsdev</td><td><code>bin/chigpio</code>、<code>bin/chstest</code> + <code>*.ko</code></td><td>Makefile 里带自动 <code>insmod</code>，类 <code>chs_dev_class</code></td></tr>
-<tr><td>virtex</td><td><code>*.ko</code>（<code>virtexdma0</code>）</td><td>自实现消息队列 + <code>wake_up_interruptible</code></td></tr>
+<tr><td>virtex</td><td><code>*.ko</code>（<code>virtexdma0</code>）</td><td>自实现消息队列（spinlock 保护并发 read/write）+ <code>wake_up_interruptible</code></td></tr>
 <tr><td>RDMA</td><td><code>bin/rdma_server.exe</code>、<code>bin/rdma_client.exe</code></td><td>连接上下文链表 + <code>pthread_mutex</code>，私有数据里传 rkey</td></tr>
-<tr><td>phm2f</td><td><code>bin/test_phm2f.exe</code> + <code>*.ko</code></td><td>按 chunk 写物理地址对应文件</td></tr>
+<tr><td>phm2f</td><td><code>bin/test_phm2f.exe</code> + <code>*.ko</code></td><td>按 chunk 写物理地址对应文件；ioctl 需 <code>CAP_SYS_ADMIN</code>，WRITE_CHUNK 持 <code>get_file</code> 引用防与 CLOSE_FILE 并发释放</td></tr>
 <tr><td>GPIO / 4G / V4L2</td><td><code>bin/mes909</code>、<code>bin/imgfilesnap.exe</code>、<code>bin/VideoCapture</code></td><td><code>linuxsnap.c</code> 默认设备 <code>/dev/video0</code>，mmap 抓帧</td></tr>
 <tr><td>顶层库代码</td><td>—</td><td><code>routine.c</code>、<code>linuxsnap.c</code>、<code>gpio.h</code>、<code>me909s.h</code>、<code>test.c</code>（多 <code>-D</code> 复用同一份源码）</td></tr>
 </tbody></table>
@@ -628,7 +649,7 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 </div>
 <div class="dv"></div>
 <div class="fc">
-<div class="fd" style="background:rgba(249,115,22,.06)"><div class="dm">1</div><div><div class="lb" style="font-size:.6rem">pthd_pool_init(queue_size, worker_num) 预创建线程</div></div></div>
+<div class="fd" style="background:rgba(249,115,22,.06)"><div class="dm">1</div><div><div class="lb" style="font-size:.6rem">pthd_pool_init(queue_size, worker_num) 预创建线程；创建失败会广播退出并 join 已建 worker 再释放池</div></div></div>
 <div class="dx">↓</div>
 <div class="fd" style="background:rgba(245,158,11,.06)"><div class="dm">2</div><div><div class="lb" style="font-size:.6rem">pthd_pool_add_task(pool, task_fn, arg) 加锁入 FIFO 队尾并 signal</div></div></div>
 <div class="dx">↓</div>
@@ -814,6 +835,7 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 <div class="rc rm"><h4>🟡 脚本内口令 / token 占位 <span class="sr sm">Medium</span></h4><p><code>shell/expect/autossh.exp</code> 里 <code>set PWD xxxxx</code> 占位、<code>shell/gitbase.sh</code> 里 <code>https://[token]@github.com/…</code>、<code>shell/shadowsocks.sh</code> 使用固定 <code>port_password</code>。</p></div>
 <div class="rc rm"><h4>🟡 lookup V2 引擎未真正落库 <span class="sr sm">Medium</span></h4><p><code>time/TimeDbMgr.cpp</code> 的 <code>connect()</code> 仍是桩（只置 <code>m_connected=true</code>），且 <code>time/CMakeLists.txt</code> 不做 sqlite3 探测、不加 <code>-DUSE_SQLITE3</code>，V2 分支的 SQL 全部只经 <code>PR_SQL</code> 打印。</p></div>
 <div class="rc rm"><h4>🟡 WS 默认广播语义 <span class="sr sm">Medium</span></h4><p>未注册 <code>WsOnMessage</code> 时，WS 服务默认把收到的消息广播给全部连接；对外提供服务需显式注册并鉴权。</p></div>
+<div class="rc rl"><h4>✅ 近期已修复（2026-11）</h4><p>IM 负索引越界与跨连接认证串线（<code>g_usrMsg</code> 改 <code>thread_local</code>）、线程池初始化失败路径 UAF、<code>String_s</code> 有界拷贝 / 空串下溢、phy_mem ioctl <code>CAP_SYS_ADMIN</code> 门槛与 WRITE_CHUNK 并发 UAF、virtexdrv 消息队列竞态、聊天栈短包过滤 / 会话表上限 / <code>stop()</code> 自 join 死锁。</p></div>
 </div>
 <div class="cd" style="margin-top:.7rem"><h4>📌 建议的下一步（按性价比）</h4>
 <table>
@@ -826,7 +848,7 @@ footer{margin-top:1.8rem;padding:1.8rem 0;border-top:1px solid var(--bdr);text-a
 </div></section>
 
 <footer>
-<div class="ct">LinxSrvc 架构分析 · 更新于 2026-11-08 · 基于工作区代码逐模块实测（含构建链、关键常量与已知缺陷）</div>
+<div class="ct">LinxSrvc 架构分析 · 更新于 2026-11-28 · 基于工作区代码逐模块实测（含构建链、关键常量与已知缺陷）</div>
 </footer>
 
 </body>
