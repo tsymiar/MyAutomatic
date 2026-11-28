@@ -136,7 +136,7 @@ public:
     static constexpr uint16_t CMD_CANCEL = 5;  // 传输取消
     static constexpr uint16_t CMD_DELETE = 6;  // 删除对端取消传输残留的半截文件
 
-    // CMD_RESPONSE.event 的接受标记：fileSize 不再兼任拒绝状态，空文件也能被接受。
+    // CMD_RESPONSE.event 的接受标记：空文件也能通过 event 明确表示接受。
     static constexpr uint8_t RESP_ACCEPT = 1;
 
     // 256KB：局域网下 64KB 分片会被逐片 RTT/ACK 限住吞吐；chunkSize 为 32 位，上限充足

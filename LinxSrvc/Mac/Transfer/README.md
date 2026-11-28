@@ -23,7 +23,7 @@ macOS 文件传输应用 —— 底层 C++ 协议引擎 + 上层 SwiftUI 界面�
                  │  TransferBridge.cpp      │
                  ├─────-────────────────────┤
                  │  TransferEngine.h / .cpp │  POSIX socket
-                 │  CommLogger.h            │  FTF 协议
+                 │  include/CommLogger.h    │  FTF 协议
                  └────────────────-─────────┘
 ```
 

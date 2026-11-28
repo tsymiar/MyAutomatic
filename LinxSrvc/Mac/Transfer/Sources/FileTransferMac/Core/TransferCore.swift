@@ -92,6 +92,50 @@ final class TransferCore: ObservableObject {
     @Published var isConnecting = false           // true while ft_connect is in flight
     @Published var pendingPartialNames: [String] = []  // cancelled sends awaiting partial-file deletion
 
+    // MARK: - LAN chat state
+
+    @Published var chatRunning = false
+    @Published var chatPeers: [ChatPeer] = []
+    @Published var chatMessages: [ChatMessage] = []
+    @Published var chatTargetIP = ""
+    @Published var chatTargetPort: UInt16 = 39001
+    @Published var chatDraft = ""
+
+    /// Maps a stable bubble id to the native message id used by delivery
+    /// events, kept out of ChatMessage so the model stays diffable.
+    var chatPendingMessages: [UUID: (String, UInt64)] = [:]
+    /// Compressed JPEG waiting for the native MSI event, in send order.
+    var chatOutgoingImages: [Data] = []
+    /// FIFO matching native MST/MSI event order (see ExpectedBubble).
+    var chatExpectedSends: [ExpectedBubble] = []
+
+    @Published var chatName: String = UserDefaults.standard.string(forKey: "chatName")
+        ?? ProcessInfo.processInfo.hostName {
+        didSet { UserDefaults.standard.set(chatName, forKey: "chatName") }
+    }
+    @Published var chatPort: String = UserDefaults.standard.string(forKey: "chatPort") ?? "39001" {
+        didSet { UserDefaults.standard.set(chatPort, forKey: "chatPort") }
+    }
+    @Published var chatDiscoveryPort: String =
+        UserDefaults.standard.string(forKey: "chatDiscoveryPort") ?? "39000" {
+        didSet { UserDefaults.standard.set(chatDiscoveryPort, forKey: "chatDiscoveryPort") }
+    }
+    @Published var chatDiscoveryAddress: String =
+        UserDefaults.standard.string(forKey: "chatDiscoveryAddress") ?? "255.255.255.255" {
+        didSet { UserDefaults.standard.set(chatDiscoveryAddress, forKey: "chatDiscoveryAddress") }
+    }
+    /// New peer message on another tab: jump to Chat (true) or notify (false).
+    @Published var chatAutoSwitch: Bool =
+        UserDefaults.standard.object(forKey: "chatAutoSwitch") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(chatAutoSwitch, forKey: "chatAutoSwitch") }
+    }
+    /// Notification body shows "sent a message" instead of the actual text.
+    @Published var chatHideNotificationBody: Bool =
+        UserDefaults.standard.object(forKey: "chatHideNotificationBody") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(chatHideNotificationBody,
+                                           forKey: "chatHideNotificationBody") }
+    }
+
     /// ENOTCONN retry policy: exponential backoff vs. short grace then close.
     /// Persisted in UserDefaults; pushed to the engine on change and on every new engine.
     @Published var backoffEnabled: Bool = UserDefaults.standard.bool(forKey: "backoffEnabled") {
@@ -172,6 +216,8 @@ final class TransferCore: ObservableObject {
         // ~TransferEngine emits logs; clear both callbacks before destroying so
         // no C log can reach a deinitialising self.
         ft_set_log_callback(nil, nil)
+        ft_chat_set_event_callback(nil, nil)
+        ft_chat_stop()
         if let engine = handle {
             ft_set_progress_callback(engine, nil, nil)
             ft_destroy(engine)

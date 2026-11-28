@@ -5,13 +5,17 @@ let package = Package(
     name: "FileTransfer",
     platforms: [.macOS(.v13)],
     targets: [
-        // C++ core library
         .target(
             name: "FileTransferCore",
             path: "Sources/FileTransferCore",
             sources: [
                 "TransferEngine.cpp",
-                "TransferBridge.cpp"
+                "TransferBridge.cpp",
+                "ChatBridge.cpp",
+                "Chat/kcp/ikcp.c",
+                "Chat/KcpSocket.cpp",
+                "Chat/LanMessenger.cpp",
+                "Chat/message/Message.cpp"
             ],
             publicHeadersPath: "include",
             cxxSettings: [
@@ -21,7 +25,6 @@ let package = Package(
                 .linkedLibrary("c++")
             ]
         ),
-        // Swift UI application
         .executableTarget(
             name: "FileTransferMac",
             dependencies: ["FileTransferCore"],

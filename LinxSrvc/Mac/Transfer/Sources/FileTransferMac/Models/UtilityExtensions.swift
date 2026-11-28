@@ -22,3 +22,11 @@ let timeFormatter: DateFormatter = {
     fmt.timeStyle = .short
     return fmt
 }()
+
+/// Chat bubbles show seconds; keep the short formatter for logs and device lists.
+let chatTimeFormatter: DateFormatter = {
+    let fmt = DateFormatter()
+    fmt.dateStyle = .none
+    fmt.timeStyle = .medium
+    return fmt
+}()

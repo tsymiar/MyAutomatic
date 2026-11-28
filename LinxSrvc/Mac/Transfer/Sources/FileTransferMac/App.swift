@@ -15,7 +15,7 @@ struct FileTransferApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(core)
-                .frame(minWidth: 680, minHeight: 480)
+                .frame(minWidth: 900, minHeight: 570)
                 .background(TabTitle())
         }
         .windowResizability(.contentMinSize)

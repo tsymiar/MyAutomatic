@@ -193,7 +193,7 @@ struct ClientView: View {
                 .foregroundColor(.secondary)
             Text("Remote file:")
                 .foregroundColor(.secondary)
-            MacTextField(text: $pullFileName, placeholder: "e.g. report.pdf",
+            MacTextField(text: $pullFileName, placeholder: "e.g. local.doc",
                          width: 220, isDisabled: core.isBusy,
                          onSubmit: { core.requestFile(pullFileName) })
             Button {

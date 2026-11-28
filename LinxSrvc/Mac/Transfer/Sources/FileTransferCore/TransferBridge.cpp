@@ -133,7 +133,7 @@ void ft_set_log_callback(FT_LogCallback callback, void* userData)
         std::lock_guard<std::mutex> lock(g_logMutex);
         g_logSink = {callback, userData};
     }
-    g_logOutputFunc.store(callback ? logTrampoline : nullptr, std::memory_order_release);
+    g_logOutputFunc = callback ? logTrampoline : nullptr;
 }
 
 bool ft_is_connected(FT_Handle handle) {

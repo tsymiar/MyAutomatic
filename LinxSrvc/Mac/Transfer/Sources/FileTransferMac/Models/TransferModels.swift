@@ -3,11 +3,10 @@ import Foundation
 /// Per-role status text shared by the Server and Client tabs. One `@Published`
 /// value keeps both tabs' state together while each role stays logically distinct.
 struct RoleStatus {
-    var server: String = ""   // Server tab: server lifecycle + receive progress
-    var client: String = ""   // Client tab: connection + send/receive progress
+    var server: String = ""
+    var client: String = ""
 }
 
-/// Transfer task model
 struct TransferTask: Identifiable, Equatable {
     let id = UUID()
     let fileName: String
@@ -71,7 +70,6 @@ struct DiscoveredServer: Identifiable, Equatable {
 /// Server-side device snapshot. A short-lived connection stays listed as
 /// offline so the device remains visible after the socket closes.
 struct ConnectedDevice: Identifiable, Equatable {
-    // Different ports on one IP are distinct sessions; using ip alone would collide row ids.
     var id: String { "\(ip):\(port)" }
     let ip: String
     let port: UInt16

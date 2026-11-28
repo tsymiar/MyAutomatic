@@ -1,7 +1,3 @@
-//
-// By Shenyrion, 2025.
-//
-
 #include "TransferEngine.h"
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -26,8 +22,8 @@
 #include <sstream>
 #include <string>
 
-// 由 TransferBridge.cpp 指向 Swift 控制台
-std::atomic<LogOutputFunc> g_logOutputFunc{ nullptr };
+// 由 TransferBridge.cpp 指向 Swift 控制台（指针大小读写在这些平台上原子）
+LogOutputFunc g_logOutputFunc = nullptr;
 
 static inline void fillHeader(FileHeader& h, uint16_t cmd)
 {
@@ -1242,7 +1238,6 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
                 break;
             }
 
-            // push 模式：对端推文件过来
             session->pendingFileName = safeName;
             session->pendingFileSize = header.fileSize;
             session->transSize = 0;
@@ -1724,7 +1719,7 @@ int TransferEngine::requestFile(const std::string& ip, unsigned short port, cons
         LOG_ERR("recvHeader() failed: no response from server");
         return -4;
     }
-    // RESP_ACCEPT 表示接受（fileSize 可为 0 的空文件）；未带标记的旧端沿用 fileSize>0 语义。
+    // 接受由 RESP_ACCEPT 明确标记；fileSize 为 0 且没有标记即视为拒绝。
     if (response.event != RESP_ACCEPT && response.fileSize == 0) {
         LOG_ERR("pull request rejected by server: %s (not found or not a regular file)",
             fileName.c_str());
@@ -1792,7 +1787,6 @@ int TransferEngine::receivePullData(int sock, const std::string& fileName, uint6
             break;
         }
         if (header.cmd == CMD_CANCEL) {
-            // 对端取消了它正在代发的数据
             out.close();
             if (m_progressCallback) {
                 m_progressCallback(received, fileSize, "Pull cancelled by peer",
