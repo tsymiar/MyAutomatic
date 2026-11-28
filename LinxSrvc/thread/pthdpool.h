@@ -51,8 +51,6 @@ typedef struct Pool {
 } pthd_pool_t;
 
 typedef void* (*pthd_func_t)(void*);
-//线程数组索引
-static int threads[MAX_THRD_NUM];
 /**
   * @brief     初始化线程池
   * @param     sz_que: 队列长度

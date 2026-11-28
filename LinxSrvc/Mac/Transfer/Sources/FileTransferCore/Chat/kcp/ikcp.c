@@ -587,7 +587,6 @@ static void ikcp_shrink_buf(ikcpcb *kcp)
 static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
 {
 	struct IQUEUEHEAD *p, *next;
-	IINT32 pkt_rtt;
 
 	if (_itimediff(sn, kcp->snd_una) < 0 || _itimediff(sn, kcp->snd_nxt) >= 0)
 		return;
@@ -598,7 +597,7 @@ static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
 		if (sn == seg->sn) {
 			kcp->ackedlen += seg->len;
 			if (kcp->ccops && kcp->ccops->on_pkt_acked) {
-				pkt_rtt = -1;
+				IINT32 pkt_rtt = -1;
 				if (_itimediff(kcp->current, seg->ts) >= 0) {
 					pkt_rtt = _itimediff(kcp->current, seg->ts);
 				}
@@ -980,7 +979,6 @@ void ikcp_flush(ikcpcb *kcp)
 	IUINT32 resent, cwnd;
 	IUINT32 rtomin;
 	IUINT32 prior_cwnd;
-	IUINT32 eff_cwnd, cur_inflight;
 	IINT32 pacing_budget = -1;
 	struct IQUEUEHEAD *p;
 	int change = 0;
@@ -1100,6 +1098,7 @@ void ikcp_flush(ikcpcb *kcp)
 	// check on_app_limited
 	if (kcp->ccops && kcp->ccops->on_app_limited) {
 		if (iqueue_is_empty(&kcp->snd_queue)) {
+			IUINT32 eff_cwnd, cur_inflight;
 			eff_cwnd = _imin_(kcp->snd_wnd, kcp->rmt_wnd);
 			eff_cwnd = _imin_(kcp->cwnd, eff_cwnd);
 			cur_inflight = kcp->nsnd_buf;
@@ -1315,7 +1314,8 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current)
 int ikcp_setmtu(ikcpcb *kcp, int mtu)
 {
 	char *buffer;
-	if (mtu < 50 || mtu < (int)IKCP_OVERHEAD) 
+	// mtu >= 50 already implies mtu >= IKCP_OVERHEAD (24), so no second check
+	if (mtu < 50)
 		return -1;
 	buffer = (char*)ikcp_malloc((mtu + IKCP_OVERHEAD) * 3);
 	if (buffer == NULL) 

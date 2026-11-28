@@ -74,7 +74,7 @@ public:
     String_s toUpperCase_();
     static char* itoa_(int num, char* str, int radix);
     static int memcmp_(const void* ptr1, const void* ptr2, int size);
-    static char* strcpy_(char* dest, const char* src, int len = 1024);
+    static char* strcpy_(char* dst, const char* src, int len = 1024);
     static size_t strlen_(const char* str);
     static char* /*__cdecl*/strcat_(char* destination, const char* source);
     static int strcut_(unsigned char* str, char ch, char* str1, char* str2);
@@ -200,7 +200,8 @@ inline String_s String_s::trim_()
             break;
         }
     }
-    for (i = len - 1; i > 0; i--) {
+    // 空串时 len-1 会无符号下溢
+    for (i = (len == 0) ? 0 : len - 1; i > 0; i--) {
         if (m_data[i] != ' ') {
             k = i;
             break;
@@ -368,14 +369,17 @@ inline int String_s::memcmp_(const void* ptr1, const void* ptr2, int size)
     return(*((unsigned char*)ptr1) - *((unsigned char*)ptr2));
 }
 //字符串拷贝
-inline char* String_s::strcpy_(char* dest, const char* src, int len)
+inline char* String_s::strcpy_(char* dst, const char* src, int len)
 {
-    assert((dest != NULL) && (src != NULL));
-    int available = len;
-    char* strDestCopy = dest;
-    while ((*dest++ = *src++) != '\0' && --available > 0)
-        len = (int)NULL;
-    return strDestCopy; //返回字符串以支持链式表达式
+    assert((dst != NULL) && (src != NULL));
+    if (dst == NULL || src == NULL || len <= 0)
+        return dst;
+    // 有界拷贝：最多写 len 字节并保证 '\0' 结尾
+    int i = 0;
+    for (; i < len - 1 && src[i] != '\0'; ++i)
+        dst[i] = src[i];
+    dst[i] = '\0';
+    return dst; //返回字符串以支持链式表达式
 }
 //计算字符个数（字符串长度）
 inline size_t String_s::strlen_(const char* str)
@@ -410,7 +414,9 @@ inline int String_s::strcut_(unsigned char* src, char ch, char* left, char* righ
             break;
         }
     if (!exist) {
-        strcpy_(left, (const char*)src, (int)strlen_((const char*)src) + 1);
+        // 先剪至 s1 的 16 字节，防止溢出 left
+        sprintf_s(s1, 16, "%s", (const char*)src);
+        strcpy_(left, s1, (int)strlen_(s1) + 1);
         right[0] = '\0';
         return -1;
     }

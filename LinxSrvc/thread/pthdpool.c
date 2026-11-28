@@ -111,18 +111,25 @@ pthd_pool_t* pthd_pool_init(int sz_que, int thrd_num)
         goto failure;
     }
     /* No custom stack: the old code shared one stack across threads, causing corruption */
-    int i, j;
-    for (i = j = 0; i < pool->thrd_num; i++) {
+    int i, active = 0;
+    for (i = 0; i < pool->thrd_num; i++) {
         if (pthread_create(&(pool->thrd_id[i]), null,
             pthd_thrd_func, (void*)pool) != 0) {
             goto failure;
-        } else {
-            threads[j] = i;
-            j++;
         }
+        active++;
     }
     return pool;
 failure:
+    /* Stop and join created workers first, else they would use the freed pool */
+    if (active > 0) {
+        pthread_mutex_lock(&pool->queue_lock);
+        pool->dispose = true;
+        pthread_cond_broadcast(&pool->queue_cond);
+        pthread_mutex_unlock(&pool->queue_lock);
+        for (i = 0; i < active; i++)
+            pthread_join(pool->thrd_id[i], null);
+    }
     pthd_pool_free(pool);
     return null;
 }
@@ -190,7 +197,7 @@ int pthd_pool_destroy(pthd_pool_t* pool)
     int i = 0;
     for (; i < pool->thrd_num; i++) {
         /* pthread_t is unsigned on Linux; the old int<0 guard skipped the join */
-        if (pthread_join(pool->thrd_id[threads[i]], null) != 0) {
+        if (pthread_join(pool->thrd_id[i], null) != 0) {
             err = -3;
         }
     }

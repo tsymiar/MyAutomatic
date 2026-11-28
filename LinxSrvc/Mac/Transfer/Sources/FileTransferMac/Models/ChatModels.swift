@@ -81,31 +81,53 @@ enum ChatEvent {
     }
 
     private static func parseMessage(_ text: String) -> ChatEvent {
-        let parts = fields(text, 4)
-        guard let verb = parts.first else { return .unknown }
+        guard let verb = fields(text, 4).first else { return .unknown }
         switch verb {
-        case "MLN":
-            guard parts.count >= 4, let port = UInt16(parts[2]) else { return .unknown }
-            return .listening(ip: parts[1], port: port, name: parts[3])
-        case "MST":
-            guard parts.count >= 4, let id = UInt64(parts[2]) else { return .unknown }
-            return .sending(ip: parts[1], messageID: id, body: parts[3])
-        case "MSI":
-            guard parts.count >= 3, let id = UInt64(parts[2]) else { return .unknown }
-            return .sendingImage(ip: parts[1], messageID: id)
-        case "MDV", "MUD", "MSF":
-            guard parts.count >= 3, let id = UInt64(parts[2]) else { return .unknown }
-            let detail = parts.count >= 4 ? parts[3] : ""
-            return .delivery(ip: parts[1], messageID: id,
-                             delivered: verb == "MDV", detail: detail)
-        case "MRT":
-            guard parts.count >= 4 else { return .unknown }
-            return .received(ip: parts[1], name: parts[2], body: parts[3])
-        case "MRI":
-            guard parts.count >= 4 else { return .unknown }
-            return .image(ip: parts[1], name: parts[2], base64: parts[3])
-        default:
-            return .unknown
+        case "MLN": return parseListening(text)
+        case "MST": return parseSending(text)
+        case "MSI": return parseSendingImage(text)
+        case "MDV", "MUD", "MSF": return parseDelivery(text, verb: verb)
+        case "MRT": return parseReceived(text)
+        case "MRI": return parseImage(text)
+        default: return .unknown
         }
+    }
+
+    private static func parseListening(_ text: String) -> ChatEvent {
+        let parts = fields(text, 4)
+        guard parts.count >= 4, let port = UInt16(parts[2]) else { return .unknown }
+        return .listening(ip: parts[1], port: port, name: parts[3])
+    }
+
+    private static func parseSending(_ text: String) -> ChatEvent {
+        let parts = fields(text, 4)
+        guard parts.count >= 4, let id = UInt64(parts[2]) else { return .unknown }
+        return .sending(ip: parts[1], messageID: id, body: parts[3])
+    }
+
+    private static func parseSendingImage(_ text: String) -> ChatEvent {
+        let parts = fields(text, 3)
+        guard parts.count >= 3, let id = UInt64(parts[2]) else { return .unknown }
+        return .sendingImage(ip: parts[1], messageID: id)
+    }
+
+    private static func parseDelivery(_ text: String, verb: String) -> ChatEvent {
+        let parts = fields(text, 4)
+        guard parts.count >= 3, let id = UInt64(parts[2]) else { return .unknown }
+        let detail = parts.count >= 4 ? parts[3] : ""
+        return .delivery(ip: parts[1], messageID: id,
+                         delivered: verb == "MDV", detail: detail)
+    }
+
+    private static func parseReceived(_ text: String) -> ChatEvent {
+        let parts = fields(text, 4)
+        guard parts.count >= 4 else { return .unknown }
+        return .received(ip: parts[1], name: parts[2], body: parts[3])
+    }
+
+    private static func parseImage(_ text: String) -> ChatEvent {
+        let parts = fields(text, 4)
+        guard parts.count >= 4 else { return .unknown }
+        return .image(ip: parts[1], name: parts[2], base64: parts[3])
     }
 }

@@ -123,7 +123,27 @@ extension TransferCore {
     // MARK: - Event handling
 
     func handleChatEvent(type: Int32, text: String) {
-        switch ChatEvent(type: type, text: text) {
+        let event = ChatEvent(type: type, text: text)
+        switch event {
+        case .peerClear, .peerAdd, .peerRemove:
+            applyChatPeerEvent(event)
+        case .listening(let ip, let port, let name):
+            appendLog("LAN chat ready: \(name) (\(ip):\(port))")
+        case .sending, .sendingImage, .delivery:
+            applyChatSendState(event)
+        case .received(let ip, let name, let body):
+            appendIncomingMessage(text: body, ip: ip, name: name, imageData: nil)
+        case .image(let ip, let name, let base64):
+            appendIncomingMessage(text: "[Photo]", ip: ip, name: name,
+                                  imageData: Data(base64Encoded: base64))
+        case .unknown:
+            break
+        }
+    }
+
+    /// Peer list: add/remove/clear, retarget when the selected peer leaves
+    private func applyChatPeerEvent(_ event: ChatEvent) {
+        switch event {
         case .peerClear:
             chatPeers.removeAll()
         case .peerAdd(let ip, let port, let name):
@@ -134,8 +154,14 @@ extension TransferCore {
                 $0.ip == ip && $0.port == port && $0.name == name
             }
             if chatTargetIP == ip, chatTargetPort == port { selectChatPeer(nil) }
-        case .listening(let ip, let port, let name):
-            appendLog("LAN chat ready: \(name) (\(ip):\(port))")
+        default:
+            break
+        }
+    }
+
+    /// MST/MSI create or re-bind a bubble; delivery events flip its status
+    private func applyChatSendState(_ event: ChatEvent) {
+        switch event {
         case .sending(let ip, let id, let body):
             if case .restore(let bubbleID) = popExpectedSend() {
                 chatPendingMessages[bubbleID] = (ip, id)
@@ -143,9 +169,7 @@ extension TransferCore {
                 let message = ChatMessage(kind: .sent, text: body, peerName: chatName,
                                           peerIP: ip, peerPort: chatTargetPort,
                                           timestamp: Date(), status: .sending)
-                chatMessages.append(message)
-                chatPendingMessages[message.id] = (ip, id)
-                trimChatMessages()
+                appendMessage(message, pendingFor: (ip, id))
             }
         case .sendingImage(let ip, let id):
             if case .restore(let bubbleID) = popExpectedSend() {
@@ -156,9 +180,7 @@ extension TransferCore {
                                           peerIP: ip, peerPort: chatTargetPort,
                                           timestamp: Date(), status: .sending,
                                           imageData: imageData)
-                chatMessages.append(message)
-                chatPendingMessages[message.id] = (ip, id)
-                trimChatMessages()
+                appendMessage(message, pendingFor: (ip, id))
             }
         case .delivery(_, let id, let delivered, let detail):
             // Native ids are unique per messenger instance; the ACK's reported
@@ -170,20 +192,23 @@ extension TransferCore {
                 if !delivered && !detail.isEmpty { appendLog("Chat: \(detail)") }
             }
             chatPendingMessages.removeValue(forKey: messageID)
-        case .received(let ip, let name, let body):
-            let message = ChatMessage(kind: .received, text: body, peerName: name,
-                                      peerIP: ip, peerPort: 0, timestamp: Date())
-            chatMessages.append(message)
-            trimChatMessages()
-        case .image(let ip, let name, let base64):
-            let message = ChatMessage(kind: .received, text: "[Photo]",
-                                      peerName: name, peerIP: ip, peerPort: 0,
-                                      timestamp: Date(), imageData: Data(base64Encoded: base64))
-            chatMessages.append(message)
-            trimChatMessages()
-        case .unknown:
+        default:
             break
         }
+    }
+
+    /// Append a bubble, record its pending native id, keep the history bounded
+    private func appendMessage(_ message: ChatMessage, pendingFor pending: (ip: String, id: UInt64)? = nil) {
+        chatMessages.append(message)
+        if let pending { chatPendingMessages[message.id] = pending }
+        trimChatMessages()
+    }
+
+    private func appendIncomingMessage(text: String, ip: String, name: String, imageData: Data?) {
+        let message = ChatMessage(kind: .received, text: text, peerName: name,
+                                  peerIP: ip, peerPort: 0, timestamp: Date(),
+                                  imageData: imageData)
+        appendMessage(message)
     }
 
     /// Retry in place: bubble stays, the next MST/MSI event re-binds it via the

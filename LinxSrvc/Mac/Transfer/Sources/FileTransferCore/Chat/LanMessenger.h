@@ -189,6 +189,8 @@ private:
     std::thread* m_discoveryThread{ nullptr };
     std::thread* m_sendThread{ nullptr };
     std::thread* m_kcpThread{ nullptr };
+    /** Guards the worker-thread pointers */
+    mutable std::mutex m_threadMutex;
     /** Created in start(), torn down in stop() */
     KcpSocket m_kcp;
 

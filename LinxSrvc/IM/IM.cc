@@ -199,7 +199,8 @@ struct zone_file {
     unsigned int getSize() const { return sizeof(*this) + (int)(zone.ciUsr * sizeof(member)); }
 }zones[MAX_ZONES];
 
-static USER g_usrMsg = {};
+// thread_local: one copy per connection, no cross-connection auth data races
+static thread_local USER g_usrMsg = {};
 
 void pipesig_handler(int s)
 {
@@ -1060,7 +1061,9 @@ comm_err0:
     {
         for (int i = 0; i < MAX_ACTIVE; i++)
             set_n_get_mem(&active[i], i);
-        memset(active[user_is_line(g_usrMsg.usr)].user, 0, FiledSize);
+        int line = user_is_line(g_usrMsg.usr);
+        if (line >= 0)
+            memset(active[line].user, 0, FiledSize);
     }
 #if !defined _WIN32
     comm_err1 : {

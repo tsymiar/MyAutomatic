@@ -131,6 +131,11 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
     struct phy_mem_private* priv = file->private_data;
     long stats = 0;
 
+    /* Physical-memory R/W and arbitrary-fd writes are kernel primitives:
+       require CAP_SYS_ADMIN */
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+
     switch (cmd) {
     case IOCTL_SET_PHY_ADDR: {
         struct phy_addr_params params;
@@ -231,7 +236,9 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
             return -EINVAL;
         }
 
-        // Acquire file-level lock
+        /* Pin the file and lock the handle under global_lock: CLOSE_FILE would
+           otherwise free them mid-write (UAF) */
+        get_file(uh->file);
         mutex_lock(&uh->lock);
         mutex_unlock(&priv->global_lock);
 
@@ -242,6 +249,7 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
             &pos);
 
         mutex_unlock(&uh->lock);
+        fput(uh->file);
 
         if (written < 0)
             return written;

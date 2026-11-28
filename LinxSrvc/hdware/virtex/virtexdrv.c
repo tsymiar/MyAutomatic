@@ -114,6 +114,8 @@ static struct device* g_device = NULL;
 static dev_t g_devNo;
 static int g_majId = 0x123, g_minid;
 static Queue g_queue;
+/* Protects g_queue against concurrent read()/write() */
+static DEFINE_SPINLOCK(g_queue_lock);
 static ST_UsrMsg g_msg_user;
 static volatile int ev_ok = 0;
 static volatile int g_ddrOk = 0;
@@ -156,13 +158,16 @@ static ssize_t virtex_dev_read(struct file* flip, char* buf, size_t len, loff_t*
     if (copy_to_user(buf, &g_msg_user, sizeof(ST_UsrMsg)))
         return -EFAULT;
 #endif
-    if (mq_size(&g_queue) > 0) {
-        msg = msg_front(&g_queue);
-        if (msg) {
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&g_queue_lock, flags);
+        if (g_queue.head) {
+            msg = g_queue.head;
             // read before pop frees the node
             notify = msg->notify;
             msg_pop(&g_queue);
         }
+        spin_unlock_irqrestore(&g_queue_lock, flags);
     }
     printk("virtex_dev_read [%08x, %lu, %d].\n", flip->f_flags, len, notify);
     return sizeof(ST_UsrMsg);
@@ -176,7 +181,12 @@ static ssize_t virtex_dev_write(struct file* flip, const char* buf, size_t len, 
 #endif
     printk("virtex_dev_write [val=%d,bus=0x%llx,phy=0x%llx,size=%llu].\n",
         g_msg_user.msg.tex.val, g_msg_user.msg.bar.busAddr, g_msg_user.msg.bar.phyAddr, g_msg_user.msg.bar.winSize);
-    msg_push(&g_queue, g_msg_user);
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&g_queue_lock, flags);
+        msg_push(&g_queue, g_msg_user);
+        spin_unlock_irqrestore(&g_queue_lock, flags);
+    }
     return sizeof(ST_UsrMsg);
 }
 
@@ -388,7 +398,12 @@ static void __exit device_exit(void)
     cdev_del(&g_cdev);                                                //注销cdev
     device_destroy(g_class, g_devNo);                                 //注销设备
     class_destroy(g_class);                                           //注销类
-    mq_deinit(&g_queue);
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&g_queue_lock, flags);
+        mq_deinit(&g_queue);
+        spin_unlock_irqrestore(&g_queue_lock, flags);
+    }
     printk("virtex device exit ok!\n");
 }
 

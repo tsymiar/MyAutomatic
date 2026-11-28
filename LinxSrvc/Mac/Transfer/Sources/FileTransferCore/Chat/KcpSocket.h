@@ -13,6 +13,12 @@
 /** Recycle a peer's session after this long without traffic */
 #define KCP_PEER_TIMEOUT_MS 60000
 
+/** Session table cap, so forged packets cannot grow it without bound */
+#define KCP_MAX_PEERS 64
+
+/** Minimum KCP packet: the 24-byte header */
+#define KCP_MIN_PACKET 24
+
 /**
  * Called when one complete KCP message arrives.
  * data is not NUL-terminated: use len; peerIp/peerPort identify the sender among multiple peers.

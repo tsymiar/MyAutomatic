@@ -25,7 +25,12 @@ static inline unsigned int kcpClockMs()
 
 static inline void kcpSleepMs(unsigned long ms)
 {
-    usleep(ms * 1000);
+    // nanosleep instead of obsolete usleep (CWE-676)
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+    }
 }
 
 /** ikcp output: send via the peer's UDP socket (user carries socket + destination) */
@@ -66,7 +71,8 @@ static std::string peerKey(const struct sockaddr_in& addr, IUINT32 conv)
     char ip[INET_ADDRSTRLEN] = {0};
     inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip));
     char key[64];
-    snprintf(key, sizeof(key), "%s:%u:%08x", ip, (unsigned)ntohs(addr.sin_port), conv);
+    snprintf(key, sizeof(key), "%s:%u:%08x", ip, (unsigned)ntohs(addr.sin_port),
+             (unsigned int)conv);
     return std::string(key);
 }
 
@@ -180,6 +186,20 @@ KcpPeer* KcpSocket::findOrCreatePeerLocked(const struct sockaddr_in& from, IUINT
     peer->addr = from;
     peer->lastActiveMs = kcpClockMs();
     setupKcp(peer, conv);
+    // Table full: evict the least recently active session
+    while (m_peers.size() >= KCP_MAX_PEERS) {
+        auto oldest = m_peers.begin();
+        for (auto it = m_peers.begin(); it != m_peers.end(); ++it) {
+            if (it->second->lastActiveMs < oldest->second->lastActiveMs) {
+                oldest = it;
+            }
+        }
+        LOGI("KCP server: evicting oldest peer %s to cap table\n",
+             peerAddrText(oldest->second->addr).c_str());
+        ikcp_release(oldest->second->kcp);
+        delete oldest->second;
+        m_peers.erase(oldest);
+    }
     m_peers[key] = peer;
     LOGI("KCP server: new peer %s conv=%08x (total=%zu)\n",
          peerAddrText(from).c_str(), conv, m_peers.size());
@@ -262,6 +282,10 @@ void KcpSocket::runLoop()
                                    (struct sockaddr*)&fromAddr, &addrLen);
             if (n <= 0) {
                 break;
+            }
+            if (n < KCP_MIN_PACKET) {
+                // Too short for a KCP header: skip (ikcp_getconv would read garbage)
+                continue;
             }
             KcpPeer* peer = nullptr;
             {

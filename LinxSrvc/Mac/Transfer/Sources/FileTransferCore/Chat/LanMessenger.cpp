@@ -28,6 +28,16 @@
 /** How many received ids to remember for duplicate suppression */
 #define LAN_SEEN_CAP 200
 
+/** nanosleep-based sleep (usleep is obsolete: CWE-676) */
+static void lanSleepMs(unsigned long ms)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+    }
+}
+
 namespace {
 
     /** 2-char wire magic: WA/WR announce-reply, WM/WF message-fragment. */
@@ -183,7 +193,7 @@ std::string LanMessenger::sanitize(const std::string& in)
         while (end > 0 && ((unsigned char)out[end] & 0xC0) == 0x80) {
             --end;
         }
-        out = out.substr(0, end);
+        out.resize((size_t)end);
     }
     return out;
 }
@@ -251,10 +261,13 @@ int LanMessenger::start(const std::string& name, const std::string& selfIp, int 
     m_kcp.setRecvCallback(&LanMessenger::onKcpMessage, this);
 
     m_running.store(true);
-    m_kcpThread = new std::thread([this]() { kcpLoop(); });
-    m_announceThread = new std::thread([this]() { announceLoop(); });
-    m_discoveryThread = new std::thread([this]() { discoveryLoop(); });
-    m_sendThread = new std::thread([this]() { sendLoop(); });
+    {
+        std::lock_guard<std::mutex> lock(m_threadMutex);
+        m_kcpThread = new std::thread([this]() { kcpLoop(); });
+        m_announceThread = new std::thread([this]() { announceLoop(); });
+        m_discoveryThread = new std::thread([this]() { discoveryLoop(); });
+        m_sendThread = new std::thread([this]() { sendLoop(); });
+    }
 
     pushEvent(LAN_PEER, "PCL");
     pushEvent(LAN_MESSAGE,
@@ -266,6 +279,23 @@ int LanMessenger::start(const std::string& name, const std::string& selfIp, int 
 
 void LanMessenger::stop()
 {
+    // Called from a worker callback: joining that thread from itself would deadlock,
+    // so hand teardown to a reaper; the caller exits its loop and gets joined there.
+    {
+        const auto self = std::this_thread::get_id();
+        std::lock_guard<std::mutex> lock(m_threadMutex);
+        const bool onWorker =
+            (m_kcpThread != nullptr && m_kcpThread->get_id() == self)
+            || (m_announceThread != nullptr && m_announceThread->get_id() == self)
+            || (m_discoveryThread != nullptr && m_discoveryThread->get_id() == self)
+            || (m_sendThread != nullptr && m_sendThread->get_id() == self);
+        if (onWorker) {
+            std::thread([this]() { stop(); }).detach();
+            return;
+        }
+    }
+
+    std::lock_guard<std::mutex> threadLock(m_threadMutex);
     if (!m_running.load()) {
         return;
     }
@@ -395,12 +425,12 @@ void LanMessenger::announceLoop()
     for (int i = 0; i < 3 && m_running.load(); ++i) {
         announceOnce();
         if (i < 2) {
-            usleep(200 * 1000);
+            lanSleepMs(200);
         }
     }
     while (m_running.load()) {
         for (int i = 0; i < LAN_ANNOUNCE_INTERVAL_MS / 100 && m_running.load(); ++i) {
-            usleep(100 * 1000);
+            lanSleepMs(100);
         }
         if (m_running.load()) {
             announceOnce();
@@ -506,7 +536,7 @@ void LanMessenger::discoveryLoop()
                 break;
             }
             LOGW("discovery recv error (%s), retry\n", strerror(errno));
-            usleep(300 * 1000);
+            lanSleepMs(300);
             continue;
         }
         if (n == 0) {
@@ -535,7 +565,7 @@ void LanMessenger::kcpLoop()
     bool started = false;
     while (m_running.load()) {
         if (started) {
-            usleep(500 * 1000);
+            lanSleepMs(500);
             if (!m_running.load()) {
                 break;
             }
