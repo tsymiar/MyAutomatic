@@ -10,12 +10,15 @@
 #include <linux/ioctl.h>
 #include <linux/kref.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/list.h>
+#include <linux/limits.h>
 #include <linux/version.h>
 
 #define DEVICE_NAME "phy_mem_drv"
-#define IOCTL_MAGIC 0x12347379
+#define IOCTL_MAGIC 0x79
 #define MAX_FILE_ID 256  // Maximum number of file handles supported
+#define MAX_PHY_MEM_SIZE (1ULL << 34)  // Reasonable upper bound for memremap
 
 struct phy_addr_params;
 struct chunk_params;
@@ -51,17 +54,20 @@ struct user_handle {
 // Device private data structure
 struct phy_mem_private {
     struct kref kref;
-    struct mutex global_lock;   // Global lock to protect data structures
+    struct mutex global_lock;       // Global lock to protect data structures
+    struct rw_semaphore map_lock;   // Protects the physical mapping lifetime
     phys_addr_t phys_addr;
     size_t total_size;
     void* vaddr;
-    struct list_head files;     // File handle list
-    int next_file_id;           // Next available file ID
+    struct list_head files;         // File handle list
+    int next_file_id;               // Next available file ID
 };
 
 static int major_number;
 static struct class* dev_class;
 static struct device* device;
+
+static struct file_operations fops;
 
 // Resource release function
 static void release_private(struct kref* kref)
@@ -74,8 +80,8 @@ static void release_private(struct kref* kref)
     {
         if (uh->file) {
             filp_close(uh->file, NULL);
-            mutex_destroy(&uh->lock);
         }
+        mutex_destroy(&uh->lock);
         list_del(&uh->list);
         kfree(uh);
     }
@@ -83,6 +89,7 @@ static void release_private(struct kref* kref)
     if (priv->vaddr)
         memunmap(priv->vaddr);
 
+    mutex_destroy(&priv->global_lock);
     kfree(priv);
 }
 
@@ -99,6 +106,26 @@ static struct user_handle* find_file_handle(struct phy_mem_private* priv, int id
     return NULL;
 }
 
+// Allocate an unused file ID, reusing IDs released by CLOSE_FILE
+static int alloc_file_id(struct phy_mem_private* priv)
+{
+    int id;
+
+    for (id = priv->next_file_id; id <= MAX_FILE_ID; id++) {
+        if (!find_file_handle(priv, id)) {
+            priv->next_file_id = id + 1;
+            return id;
+        }
+    }
+    for (id = 1; id < priv->next_file_id && id <= MAX_FILE_ID; id++) {
+        if (!find_file_handle(priv, id)) {
+            priv->next_file_id = id + 1;
+            return id;
+        }
+    }
+    return -EMFILE;
+}
+
 // Device open function
 static int device_open(struct inode* inode, struct file* file)
 {
@@ -110,6 +137,7 @@ static int device_open(struct inode* inode, struct file* file)
 
     kref_init(&priv->kref);
     mutex_init(&priv->global_lock);
+    init_rwsem(&priv->map_lock);
     INIT_LIST_HEAD(&priv->files);
     priv->next_file_id = 1;  // IDs start from 1
     file->private_data = priv;
@@ -143,7 +171,16 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
         if (copy_from_user(&params, (void __user*)arg, sizeof(params)))
             return -EFAULT;
 
+        if (params.total_size == 0
+            || (params.phys_addr & (PAGE_SIZE - 1))
+            || (params.total_size & (PAGE_SIZE - 1))
+            || params.total_size > MAX_PHY_MEM_SIZE
+            || params.phys_addr + params.total_size < params.phys_addr) {
+            return -EINVAL;
+        }
+
         mutex_lock(&priv->global_lock);
+        down_write(&priv->map_lock);
 
         // If memory is already mapped, unmap it first
         if (priv->vaddr) {
@@ -161,6 +198,7 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
             stats = -ENOMEM;
         }
 
+        up_write(&priv->map_lock);
         mutex_unlock(&priv->global_lock);
         break;
     }
@@ -178,6 +216,14 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
         if (!filp)
             return -EBADF;
 
+        if (!(filp->f_mode & FMODE_WRITE)
+            || !S_ISREG(file_inode(filp)->i_mode)
+            || filp->f_op == &fops
+            || (filp->f_op && filp->f_op->owner == THIS_MODULE)) {
+            fput(filp);
+            return -EINVAL;
+        }
+
         uh = kzalloc(sizeof(*uh), GFP_KERNEL);
         if (!uh) {
             fput(filp);
@@ -185,11 +231,11 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
         }
 
         mutex_lock(&priv->global_lock);
-        new_id = priv->next_file_id++;
-        if (new_id > MAX_FILE_ID) {
+        new_id = alloc_file_id(priv);
+        if (new_id < 0) {
             kfree(uh);
             fput(filp);
-            stats = -EMFILE;
+            stats = new_id;
             goto out;
         }
 
@@ -202,6 +248,7 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
         // Return the allocated file ID to user space
         if (copy_to_user((void __user*)arg, &new_id, sizeof(new_id))) {
             list_del(&uh->list);
+            mutex_destroy(&uh->lock);
             kfree(uh);
             fput(filp);
             stats = -EFAULT;
@@ -216,11 +263,18 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
     case IOCTL_WRITE_CHUNK: {
         struct chunk_params params;
         struct user_handle* uh;
+        struct file* file;
+        void* vaddr;
         loff_t pos;
         ssize_t written;
 
         if (copy_from_user(&params, (void __user*)arg, sizeof(params)))
             return -EFAULT;
+
+        if (params.file_offset > (size_t)LLONG_MAX
+            || params.chunk_size > (size_t)LLONG_MAX - params.file_offset) {
+            return -EINVAL;
+        }
 
         mutex_lock(&priv->global_lock);
         uh = find_file_handle(priv, params.usr_id);
@@ -236,20 +290,25 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
             return -EINVAL;
         }
 
-        /* Pin the file and lock the handle under global_lock: CLOSE_FILE would
-           otherwise free them mid-write (UAF) */
-        get_file(uh->file);
+        /* Pin the file and the mapping under global_lock, then release it:
+           CLOSE_FILE and SET_PHY_ADDR cannot free them mid-write.
+           Lock order is global_lock -> uh->lock -> map_lock */
         mutex_lock(&uh->lock);
+        file = uh->file;
+        get_file(file);
+        down_read(&priv->map_lock);
+        vaddr = priv->vaddr;
         mutex_unlock(&priv->global_lock);
 
-        pos = params.file_offset;
-        written = kernel_write(uh->file,
-            (char*)priv->vaddr + params.mem_offset,
+        pos = (loff_t)params.file_offset;
+        written = kernel_write(file,
+            (char*)vaddr + params.mem_offset,
             params.chunk_size,
             &pos);
 
+        up_read(&priv->map_lock);
         mutex_unlock(&uh->lock);
-        fput(uh->file);
+        fput(file);
 
         if (written < 0)
             return written;
@@ -261,6 +320,7 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
     case IOCTL_SYNC_FILE: {
         int file_id;
         struct user_handle* uh;
+        struct file* file;
 
         if (copy_from_user(&file_id, (void __user*)arg, sizeof(file_id)))
             return -EFAULT;
@@ -272,14 +332,15 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
             return -EINVAL;
         }
 
-        get_file(uh->file);
+        mutex_lock(&uh->lock);
+        file = uh->file;
+        get_file(file);
         mutex_unlock(&priv->global_lock);
 
-        mutex_lock(&uh->lock);
-        stats = vfs_fsync(uh->file, 0);
-        mutex_unlock(&uh->lock);
+        stats = vfs_fsync(file, 0);
 
-        fput(uh->file);
+        mutex_unlock(&uh->lock);
+        fput(file);
         break;
     }
 
@@ -317,6 +378,7 @@ static long device_ioctl(struct file* file, unsigned int cmd, unsigned long arg)
 }
 
 static struct file_operations fops = {
+    .owner = THIS_MODULE,
     .open = device_open,
     .release = device_release,
     .unlocked_ioctl = device_ioctl,

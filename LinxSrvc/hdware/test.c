@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/stat.h>
 #else
 #error compile command unsupported
@@ -19,6 +20,8 @@
 
 int main(int argc, char** argv)
 {
+    (void)argc;
+    (void)argv;
 #ifdef GPIO
     if (argc > 3) {
         set_gpio_by_direction(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]));
@@ -47,6 +50,7 @@ int main(int argc, char** argv)
     int fd = open(DEV_NODE, O_RDWR, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         perror("open [" DEV_NODE "] fail");
+        return -1;
     } else {
         char msg[SizeOfBuf];
         ssize_t len = read(fd, msg, sizeof(msg) - 1); /*Flawfinder: ignore*/
@@ -63,11 +67,21 @@ int main(int argc, char** argv)
             close(fd);
             return -1;
         }
-        ssize_t wlen = write(fd, msg, strnlen(msg, sizeof(msg)));
-        if (wlen < 0) {
-            perror("write fail");
-            close(fd);
-            return -1;
+        size_t left = strnlen(msg, sizeof(msg));
+        char* out = msg;
+        while (left > 0) {
+            ssize_t wlen = write(fd, out, left);
+            if (wlen < 0) {
+                if (errno == EINTR)
+                    continue;
+                perror("write fail");
+                close(fd);
+                return -1;
+            }
+            if (wlen == 0)
+                break;
+            out += wlen;
+            left -= (size_t)wlen;
         }
         ssize_t rlen = read(fd, msg, sizeof(msg) - 1); /*Flawfinder: ignore*/
         if (rlen < 0) {

@@ -415,28 +415,30 @@ void byteSwap64(uint64_t* val)
 #endif
 }
 
-uint64_t size2bytes(const std::string& value)
+uint64_t size2bytes(const std::string& value, bool* valid = nullptr)
 {
     uint64_t u64_size = 0;
     size_t pos = value.find_first_of("KMGTP");
     std::string num_part = value.substr(0, pos);
     std::string unit_part = (pos != std::string::npos) ? value.substr(pos, 1) : "";
     double dsize = 0;
+    if (valid) *valid = false;
     try {
-        dsize = std::stod(num_part);
+        size_t consumed = 0;
+        dsize = std::stod(num_part, &consumed);
+        if (consumed != num_part.size() || dsize < 0) return 0;
     } catch (...) {
-        dsize = 0;
+        return 0;
     }
-    if (unit_part == "T") {
-        dsize *= 1024 * 1024 * 1024 * 1024ULL;
-    } else if (unit_part == "G") {
-        dsize *= 1024 * 1024 * 1024ULL;
-    } else if (unit_part == "M") {
-        dsize *= 1024 * 1024ULL;
-    } else if (unit_part == "K") {
-        dsize *= 1024ULL;
-    }
-    u64_size = static_cast<uint64_t>(dsize);
+    uint64_t mul = 1;
+    if (unit_part == "T") mul = 1024ULL * 1024 * 1024 * 1024;
+    else if (unit_part == "G") mul = 1024ULL * 1024 * 1024;
+    else if (unit_part == "M") mul = 1024ULL * 1024;
+    else if (unit_part == "K") mul = 1024ULL;
+    else if (!unit_part.empty()) return 0;
+    if (dsize > static_cast<double>(UINT64_MAX) / mul) return 0;
+    if (valid) *valid = true;
+    u64_size = static_cast<uint64_t>(dsize) * mul;
     return u64_size;
 }
 
@@ -463,6 +465,8 @@ void usage_exit(const char* argv0)
 
 void parse_args(int argc, char** argv)
 {
+    const char* argv0 = argv[0];
+    bool have_file = false, have_total = false;
     static struct option opts[] = {
             { "file",     required_argument, NULL, 'f' },
             { "total",    required_argument, NULL, 'n' },
@@ -483,22 +487,33 @@ void parse_args(int argc, char** argv)
         switch (c) {
         case 'f':
             g_file = optarg;
+            have_file = true;
             break;
         case 'n':
             if (std::string(optarg).find("0x") == 0) {
-                g_total = strtoul(optarg, &tail, 16);
-                if (*tail) {
-                    fprintf(stderr,
-                        "invalid argument to start: %s\n",
-                        optarg);
+                errno = 0;
+                unsigned long parsed = strtoul(optarg, &tail, 16);
+                if (tail == optarg || *tail != '\0' || errno == ERANGE) {
+                    fprintf(stderr, "Error argument to total: %s\n", optarg);
                     usage_exit(argv[0]);
                 }
+                g_total = parsed;
             } else {
-                g_total = size2bytes(optarg);
+                bool valid = false;
+                g_total = size2bytes(optarg, &valid);
+                if (!valid || g_total == 0) {
+                    fprintf(stderr, "Error argument to total: %s\n", optarg);
+                    usage_exit(argv[0]);
+                }
             }
+            have_total = true;
             break;
         case 'b':
             g_bits = atoi(optarg);
+            if (g_bits != 8 && g_bits != 16 && g_bits != 32 && g_bits != 64) {
+                fprintf(stderr, "Error bits %d, only 8/16/32/64 allowed.\n", g_bits);
+                usage_exit(argv[0]);
+            }
             break;
         case 'd':
             g_decrease = (atoi(optarg) > 0 ? 1 : 0);
@@ -529,7 +544,11 @@ void parse_args(int argc, char** argv)
 
     if (argc > 1) {
         fprintf(stderr, "Too many arguments.\n");
-        usage_exit(argv[0]);
+        usage_exit(argv0);
+    }
+    if (!have_file || !have_total) {
+        fprintf(stderr, "[ERROR] both --file and --total are required.\n");
+        usage_exit(argv0);
     }
 }
 

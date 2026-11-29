@@ -15,11 +15,11 @@
 #include <termios.h>
 #include <time.h>
 
-#define TIME_WAIT 10000
+#define ME909S_WAIT_MS 10000
 #define MAX_BUF_LEN 1024
-const char* PortName = "/dev/ttyUSB0";
+static const char* const PortName = "/dev/ttyUSB0";
 
-const char ME909Arguments[11][49] = {
+static const char ME909Arguments[11][49] = {
     "ATZ",
     "AT+CPIN?",
     "AT+COPS?",
@@ -33,24 +33,30 @@ const char ME909Arguments[11][49] = {
     "ATDT*99***1#"
 };
 
-int start_pppd()
+enum MemUsbCheckResult {
+    ME909S_FOUND = 0,
+    ME909S_ERROR = -1,
+    ME909S_NOT_FOUND = -2
+};
+
+static inline int start_pppd()
 {
     return 0;
 }
 
-int mem_usb_check()
+static inline int mem_usb_check()
 {
     FILE* fusb = fopen("/sys/kernel/debug/usb/devices", "r");
     if (fusb == NULL) {
         perror("WARN: fail to read usb list file");
-        return -1;
+        return ME909S_ERROR;
     }
     size_t maxlinesize = 256;
     char* strperline = (char*)malloc(maxlinesize);
     if (strperline == NULL) {
         perror("Memory allocation failed");
         fclose(fusb);
-        return -1;
+        return ME909S_ERROR;
     }
     while (!feof(fusb) && fgets(strperline, maxlinesize - 1, fusb) != NULL) {
         size_t line_len = strnlen(strperline, maxlinesize);
@@ -58,38 +64,70 @@ int mem_usb_check()
             if (strperline[0] == 'P') {
                 char* vendor = strstr(strperline, "Vendor=");
                 char* prodid = strstr(strperline, "ProdID=");
-                if (vendor && prodid && memcmp("12d1", vendor + 7, 4) == 0 && memcmp("15c1", prodid + 7, 4) == 0) {
+                if (vendor && prodid
+                    && vendor + 7 + 4 <= strperline + line_len
+                    && prodid + 7 + 4 <= strperline + line_len
+                    && memcmp("12d1", vendor + 7, 4) == 0
+                    && memcmp("15c1", prodid + 7, 4) == 0) {
                     free(strperline);
                     fclose(fusb);
-                    return 0;
+                    return ME909S_FOUND;
                 }
             }
         }
     }
     free(strperline);
     fclose(fusb);
-    return -2;
+    return ME909S_NOT_FOUND;
 }
 
-int meat_main(void)
+static inline int me909s_write_all(int fd, const char* buf, size_t len)
+{
+    size_t left = len;
+    const char* p = buf;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("serial write fail");
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p += n;
+        left -= (size_t)n;
+    }
+    return 0;
+}
+
+static inline int me909s_send_command(int fd, const char* text, char* buff, size_t size)
+{
+    int len = snprintf(buff, size, "%s\r\n", text);
+    if (len < 0 || (size_t)len >= size)
+        return -1;
+    return me909s_write_all(fd, buff, (size_t)len);
+}
+
+static inline int meat_main(void)
 {
     fd_set rdfds;
-    FD_ZERO(&rdfds);
     struct timeval tv;
-    tv.tv_sec = 1;
-    tv.tv_usec = 500;
     char buff[256], rply[MAX_BUF_LEN];
     struct termios options;
     int me_fd;
     int tries = 0;
-    int flag = 0;
     int cmds = 0;
     int curr = 0;
+    int check = mem_usb_check();
 
-    if (mem_usb_check() == -2 && errno != 13) {
+    if (check == ME909S_ERROR) {
         printf("Fail to check me909s model!\n");
         return -1;
     }
+    if (check == ME909S_NOT_FOUND)
+        printf("WARN: me909s model not found, continuing anyway.\n");
+
     me_fd = open(PortName, O_RDWR | O_NOCTTY);
     if (me_fd == -1) {
         perror("Can't open usb file ttyUSB0");
@@ -98,9 +136,12 @@ int meat_main(void)
         fcntl(me_fd, F_SETFL, 0);
     }
 
-    bzero(&options, sizeof(options));
-
-    tcgetattr(me_fd, &options);
+    memset(&options, 0, sizeof(options));
+    if (tcgetattr(me_fd, &options) < 0) {
+        perror("tcgetattr");
+        close(me_fd);
+        return -1;
+    }
     options.c_cflag |= (CLOCAL | CREAD);
     cfsetispeed(&options, B115200);
     cfsetospeed(&options, B115200);
@@ -119,72 +160,67 @@ int meat_main(void)
         printf("Serial of %s being ready...\n", PortName);
     }
 
-    while (!flag) {
-        int ret = select(STDIN_FILENO + 1, &rdfds, NULL, NULL, &tv);
+    for (;;) {
+        FD_ZERO(&rdfds);
+        FD_SET(me_fd, &rdfds);
+        tv.tv_sec = 1;
+        tv.tv_usec = 500000;
+
+        int ret = select(me_fd + 1, &rdfds, NULL, NULL, &tv);
         if (ret < 0) {
+            if (errno == EINTR)
+                continue;
             perror("select");
             break;
-        } else if (FD_ISSET(0, &rdfds)) {
-            printf("State changed inside 1.5s, select ret = %d.\n", ret);
-        } else {
+        }
+        if (ret == 0 || !FD_ISSET(me_fd, &rdfds)) {
             tries++;
             if (tries == 1 && cmds == 0) {
-                sprintf(buff, "%s\r\n", ME909Arguments[0]);
-                write(me_fd, buff, strnlen(buff, sizeof(buff)) + 1);
-                struct timespec time = { 0 };
-                time.tv_sec = 0;
-                time.tv_nsec = TIME_WAIT * 1000;
-                nanosleep(&time, NULL);
-            } else {
-                if (tries > 1000) {
-                    printf("Cause too many timeout, checking process exit!\n");
-                    for (curr = 0; curr < 11; curr++) {
-                        printf("\t%s\n", ME909Arguments[curr]);
-                    }
-                    cmds = 11;
-                    flag = 1;
-                } else {
-                    flag = 0;
-                    continue;
+                me909s_send_command(me_fd, ME909Arguments[0], buff, sizeof(buff));
+                struct timespec nap = { 0, ME909S_WAIT_MS * 1000 };
+                nanosleep(&nap, NULL);
+            } else if (tries > 1000) {
+                printf("Cause too many timeout, checking process exit!\n");
+                for (curr = 0; curr < 11; curr++) {
+                    printf("\t%s\n", ME909Arguments[curr]);
                 }
-            }
-        }
-        if (flag) {
-            flag = 0;
-        } else {
-            ssize_t rd_stdin;
-            memset(rply, 0, sizeof(rply));
-            if ((rd_stdin = read(me_fd, rply, sizeof(rply) - 1)) > 0) { /*Flawfinder: ignore*/
-                rply[rd_stdin] = '\0'; // Null-terminate the buffer
-                if (strstr(rply, ">")) {
-                    printf("Enter text to serial: ");
-                    memset(buff, 0, sizeof(buff));
-                    scanf("%140s", buff);
-                    write(me_fd, buff, strnlen(buff, sizeof(buff)) + 1);
-                    continue;
-                } else {
-                    if (strstr(rply, "OK") == NULL)
-                        continue;
-                    if (cmds == 0)
-                        printf("First command '%s' reply:\n--------\n%s\n--------\n", ME909Arguments[0], rply);
-                    else
-                        printf("Reply from %s:\n--------\n%s\n--------\n", PortName, rply);
-                    cmds++;
-                }
-            }
-            if (strstr(rply, "CONNECT")) {
-                printf("--> Don't know what to do! Starting pppd and hoping for the best.\n");
-                start_pppd();
                 break;
             }
-            struct timespec wait_time = { 0 };
-            wait_time.tv_nsec = TIME_WAIT * 1000;
-            nanosleep(&wait_time, NULL);
+            continue;
         }
+
+        ssize_t rd_stdin;
+        memset(rply, 0, sizeof(rply));
+        if ((rd_stdin = read(me_fd, rply, sizeof(rply) - 1)) > 0) { /*Flawfinder: ignore*/
+            rply[rd_stdin] = '\0'; // Null-terminate the buffer
+            if (strstr(rply, ">")) {
+                printf("Enter text to serial: ");
+                memset(buff, 0, sizeof(buff));
+                if (scanf("%140s", buff) == 1)
+                    me909s_write_all(me_fd, buff, strnlen(buff, sizeof(buff)));
+                continue;
+            }
+            if (strstr(rply, "OK") == NULL)
+                continue;
+            if (cmds == 0)
+                printf("First command '%s' reply:\n--------\n%s\n--------\n", ME909Arguments[0], rply);
+            else
+                printf("Reply from %s:\n--------\n%s\n--------\n", PortName, rply);
+            cmds++;
+        }
+        if (strstr(rply, "CONNECT")) {
+            printf("--> Don't know what to do! Starting pppd and hoping for the best.\n");
+            start_pppd();
+            break;
+        }
+        struct timespec wait_time = { 0 };
+        wait_time.tv_nsec = ME909S_WAIT_MS * 1000;
+        nanosleep(&wait_time, NULL);
+
         memset(buff, 0, sizeof(buff));
         if (cmds <= 10 && curr == 0) {
             printf("Current AT Command %d: %s\n", cmds, ME909Arguments[cmds]);
-            strcpy(buff, ME909Arguments[cmds]);
+            me909s_send_command(me_fd, ME909Arguments[cmds], buff, sizeof(buff));
         } else {
             printf("New serial command('q' to quit): ");
             if (scanf("%64s", rply) == -1) {
@@ -192,11 +228,9 @@ int meat_main(void)
                 break;
             }
             if (memcmp("q", rply, 2) == 0)
-                return 0;
-            strcpy(buff, rply);
+                break;
+            me909s_send_command(me_fd, rply, buff, sizeof(buff));
         }
-        strcat(buff, "\r\n");
-        write(me_fd, buff, strnlen(buff, sizeof(buff)) + 1);
         tries = 0;
     }
     close(me_fd);

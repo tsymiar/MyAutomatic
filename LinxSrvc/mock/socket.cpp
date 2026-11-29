@@ -208,7 +208,16 @@ int server(int argc, char* argv[])
         fprintf(stderr, "invalid port: %s\n", argv[1]);
         return -1;
     }
-    g_state.how = (argc > 2) ? static_cast<TCPUDP>(atoi(argv[2])) : TCP;
+    if (argc > 2) {
+        int how = atoi(argv[2]);
+        if (how != TCP && how != UDP && how != MCAST) {
+            fprintf(stderr, "Error protocol: %s (0=UDP,1=TCP,2=MCAST)\n", argv[2]);
+            return -1;
+        }
+        g_state.how = static_cast<TCPUDP>(how);
+    } else {
+        g_state.how = TCP;
+    }
     int pkgsize = 1024;
     if (argc > 3) {
         pkgsize = atoi(argv[3]);
@@ -438,7 +447,12 @@ int client(int argc, char* argv[])
     }
     local.sin_port = htons(static_cast<uint16_t>(g_state.port));
     if (argc > 3) {
-        g_state.how = static_cast<TCPUDP>(atoi(argv[3]));
+        int how = atoi(argv[3]);
+        if (how != TCP && how != UDP && how != MCAST) {
+            fprintf(stderr, "Error protocol: %s (0=UDP,1=TCP,2=MCAST)\n", argv[3]);
+            return -1;
+        }
+        g_state.how = static_cast<TCPUDP>(how);
     }
     if (argc > 4) {
         caplen = atoi(argv[4]);

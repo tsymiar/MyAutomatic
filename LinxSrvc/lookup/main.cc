@@ -5,6 +5,7 @@
 
 #include <vector>
 #include <string>
+#include <sys/stat.h>
 
 void printUsage(const char* prog, std::ostream& os)
 {
@@ -122,6 +123,12 @@ int main(int argc, char* argv[])
         return 0;
     }
     std::cout << "Processing file: " << filePath << std::endl;
+
+    struct stat st;
+    if (stat(filePath.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) {
+        std::cerr << "Error: not a non-empty regular file: " << filePath << std::endl;
+        return 1;
+    }
 
     if (argc < 3) {
         processPalindromeFile(filePath);

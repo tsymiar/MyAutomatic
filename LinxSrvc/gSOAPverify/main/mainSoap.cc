@@ -352,6 +352,13 @@ int main_server(int argc, char** argv)
         // 退出码交给 main() 带回给父进程
         return -1;
     }
+    char* portTail = nullptr;
+    errno = 0;
+    long port = strtol(argv[1], &portTail, 10);
+    if (errno != 0 || portTail == argv[1] || *portTail != '\0' || port < 1 || port > 65535) {
+        std::cerr << "Error parameter port: " << argv[1] << std::endl;
+        return -1;
+    }
 
     install_signal_handlers();
 
@@ -365,7 +372,7 @@ int main_server(int argc, char** argv)
 
     pthread_mutex_init(&queue_lock, NULL);
     pthread_cond_init(&queue_cond, NULL);
-    bind_port(&Soap, atoi(argv[1]));
+    bind_port(&Soap, static_cast<int>(port));
     start_workers(&Soap, soap_thr, tid);
     g_master = Soap.master;
     accept_loop(&Soap);

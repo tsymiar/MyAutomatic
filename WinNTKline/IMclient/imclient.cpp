@@ -270,6 +270,7 @@ bool is_ip_valid(char s[])
 
 int main(int argc, char* argv[])
 {
+    signal(SIGPIPE, SIG_IGN);
     StSock sock = {};
     memset(&sock, 0, sizeof(StSock));
     if (argc > 1) {

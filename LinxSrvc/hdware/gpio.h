@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <fcntl.h>
+#include <string.h>
+#include <errno.h>
 
 #define GPIO_FILES "/sys/class/gpio/"
 
@@ -12,25 +14,25 @@ enum GpioValue {
 };
 
 struct GpioChip {
-    unsigned long gpio;
+    unsigned int gpio;
     const char* name;
 };
 
-static struct GpioChip chips[] = {
+static const struct GpioChip chips[] = {
 [0] = {
 .gpio = 57,
 .name = "CAM1_GPIO"
 },
 };
 
-int gpio_is_valid(unsigned gpio)
+static inline int gpio_is_valid(unsigned int gpio)
 {
     char file[64];
     snprintf(file, sizeof(file), "%sgpio%u", GPIO_FILES, gpio);
-    return access(file, F_OK);
+    return access(file, F_OK) == 0;
 }
 
-int gpio_request(unsigned int gpio, const char* label)
+static inline int gpio_request(unsigned int gpio, const char* label)
 {
     char value[64];
     snprintf(value, sizeof(value), GPIO_FILES "gpio%u/value", gpio);
@@ -41,12 +43,34 @@ int gpio_request(unsigned int gpio, const char* label)
     return file;
 }
 
-void gpio_free(int file)
+static inline void gpio_free(int file)
 {
     close(file);
 }
 
-int set_gpio_export(unsigned gpio, int direction_may_change)
+static inline int write_all(int file, const char* value, size_t len)
+{
+    size_t left = len;
+    const char* p = value;
+    while (left > 0) {
+        ssize_t n = write(file, p, left);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("write GPIO fail");
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    return 0;
+}
+
+static inline int set_gpio_export(unsigned int gpio, int direction_may_change)
 {
     const char* operate = direction_may_change ? "export" : "unexport";
     fprintf(stdout, "%sing GPIO %u.\n", operate, gpio);
@@ -61,13 +85,13 @@ int set_gpio_export(unsigned gpio, int direction_may_change)
 
     char pin[16];
     int len = snprintf(pin, sizeof(pin), "%u", gpio);
-    ssize_t state = write(file, pin, len);
+    int ret = write_all(file, pin, (size_t)len);
     close(file);
 
-    return state == -1 ? state : 0;
+    return ret;
 }
 
-int set_gpio_direct(unsigned gpio, int direct)
+static inline int set_gpio_direct(unsigned int gpio, int direct)
 {
     char dir[64];
     snprintf(dir, sizeof(dir), "%sgpio%u/direction", GPIO_FILES, gpio);
@@ -77,14 +101,13 @@ int set_gpio_direct(unsigned gpio, int direct)
         return file;
     }
 
-    const char* value = direct ? "out" : "in";
-    ssize_t state = write(file, value, direct ? 4 : 3);
+    int ret = write_all(file, direct ? "out" : "in", direct ? 3 : 2);
     close(file);
 
-    return state == -1 ? state : 0;
+    return ret;
 }
 
-int set_gpio_value(unsigned int gpio, int value)
+static inline int set_gpio_value(unsigned int gpio, int value)
 {
     char val[64];
     snprintf(val, sizeof(val), GPIO_FILES "gpio%u/value", gpio);
@@ -95,13 +118,13 @@ int set_gpio_value(unsigned int gpio, int value)
     }
 
     const char* ch = (value == LOW ? "0" : "1");
-    write(file, ch, 2);
+    int ret = write_all(file, ch, 1);
     close(file);
 
-    return 0;
+    return ret;
 }
 
-int get_gpio_value(unsigned gpio)
+static inline int get_gpio_value(unsigned int gpio)
 {
     char val[64];
     snprintf(val, sizeof(val), GPIO_FILES "gpio%u/value", gpio);
@@ -127,7 +150,7 @@ int get_gpio_value(unsigned gpio)
     return (ch == '0' ? 0 : 1);
 }
 
-int set_gpio_by_direction(unsigned gpio, int value, int direct)
+static inline int set_gpio_by_direction(unsigned int gpio, int value, int direct)
 {
     fprintf(stdout, "setting GPIO %u value to %s as %s pin.\n", gpio, value == LOW ? "LOW" : "HIGH", direct == 0 ? "in" : "out");
     if (set_gpio_direct(gpio, direct) != 0) {
@@ -137,7 +160,7 @@ int set_gpio_by_direction(unsigned gpio, int value, int direct)
     return set_gpio_value(gpio, value);
 }
 
-void gpio_hint(int val)
+static inline void gpio_hint(int val)
 {
     if (val >= 0) {
         printf("GPIO status [%d]\n", val);

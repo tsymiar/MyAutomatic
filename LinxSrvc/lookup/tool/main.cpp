@@ -423,9 +423,15 @@ static bool sizeMulOverflow(uint64_t value, uint64_t mul)
     return (mul != 0) && (value > (UINT64_MAX / mul));
 }
 
+#define GEN_SEEK_MAX_TOTAL (64ULL * 1024 * 1024 * 1024) /* 64GB */
+
 uint64_t sizeConvert(const std::string& sizeVal)
 {
     uint64_t u64_size = 0;
+    if (sizeVal.empty() || sizeVal[0] == '-' || sizeVal[0] == '+') {
+        fprintf(stderr, "Error total size: %s\n", sizeVal.c_str());
+        return 0;
+    }
     /* 将TB，GB，或MB等换算成B */
     for (size_t i = 0; i < sizeVal.size(); ++i) {
         uint64_t mul = 0;
@@ -442,14 +448,19 @@ uint64_t sizeConvert(const std::string& sizeVal)
         } else if (sizeVal[i] == 'K') {
             mul = 1024;
         } else {
-            continue; // 非法字符原样忽略
+            fprintf(stderr, "Error invalid total size: %s\n", sizeVal.c_str());
+            return 0;
         }
         /* 回绕会让 g_total 变成离谱的值，直接报错返回 0 */
         if (sizeMulOverflow(u64_size, mul) || (u64_size > (UINT64_MAX - add))) {
-            fprintf(stderr, "total size overflow: %s\n", sizeVal.c_str());
+            fprintf(stderr, "Error total size overflow: %s\n", sizeVal.c_str());
             return 0;
         }
         u64_size = u64_size * mul + add;
+        if (u64_size > GEN_SEEK_MAX_TOTAL) {
+            fprintf(stderr, "Error total size too large: %s\n", sizeVal.c_str());
+            return 0;
+        }
     }
     return u64_size;
 }
