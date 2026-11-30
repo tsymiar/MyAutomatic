@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 /** UDP receive buffer: ikcp's mtu is 1400, a smaller buffer truncates packets and ikcp_input fails */
 #define KCP_UDP_BUF 2048
@@ -77,4 +78,6 @@ private:
     void* m_recvUser;
     /** One session per source address + conv */
     std::map<std::string, KcpPeer*> m_peers;
+    /** Sessions queued for eviction; released on the run loop only, to avoid UAF */
+    std::vector<std::string> m_evictKeys;
 };

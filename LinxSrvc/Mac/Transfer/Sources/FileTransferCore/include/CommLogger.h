@@ -72,10 +72,13 @@ static inline void logger(const char* fm, ...)
     }
     vsnprintf(buf, (size_t)n + 1, fm, args);
     LogOutputFunc sink = g_logOutputFunc;
-    if (sink) { sink(buf); }
-    printf("%s\n", buf);
-    // Non-TTY stdout is fully buffered; flush explicitly so log lines appear promptly.
-    fflush(stdout);
+    if (sink) {
+      sink(buf);
+    } else {
+      printf("%s\n", buf);
+      // Non-TTY stdout is fully buffered; flush explicitly so log lines appear promptly.
+      fflush(stdout);
+    }
     free(buf);
   }
   va_end(args);

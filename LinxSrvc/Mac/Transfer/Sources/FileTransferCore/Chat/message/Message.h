@@ -1,6 +1,7 @@
 #ifndef CHAT_MESSAGE_H
 #define CHAT_MESSAGE_H
 
+#include <mutex>
 #include <string>
 
 // Event kinds pushed by LanMessenger. The explicit values are part of the C
@@ -27,6 +28,8 @@ public:
 
 private:
     Message() = default;
+    // Worker threads call setMessage while the sink may be (re)installed
+    mutable std::mutex m_mutex;
     ChatMessageSink m_sink = nullptr;
     void* m_userData = nullptr;
 };

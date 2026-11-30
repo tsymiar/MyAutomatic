@@ -7,9 +7,9 @@ struct TransferLogView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: TransferUI.spacingS) {
                 Image(systemName: "clock.arrow.circlepath")
-                    .font(.largeTitle)
+                    .font(.system(size: TransferUI.headerIconSize, weight: .semibold))
                     .foregroundColor(.secondary)
                 Text("Transfer History")
                     .font(.title2.bold())
@@ -17,14 +17,7 @@ struct TransferLogView: View {
 
                 if !core.transferTasks.isEmpty || !core.receivedFiles.isEmpty {
                     Button("Clear") {
-                        // Keep in-flight rows so the completion callback can still find its task by id.
-                        core.transferTasks.removeAll { task in
-                            !core.inFlightTaskIDs.contains(task.id)
-                        }
-                        core.inFlightTaskIDs.removeAll { id in
-                            !core.transferTasks.contains { $0.id == id }
-                        }
-                        core.receivedFiles.removeAll()
+                        core.clearFinishedHistory()
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -39,14 +32,8 @@ struct TransferLogView: View {
             Divider()
 
             if core.transferTasks.isEmpty && core.receivedFiles.isEmpty {
-                VStack(spacing: 16) {
-                    Image(systemName: "tray")
-                        .font(.system(size: 40))
-                        .foregroundColor(.secondary)
-                    Text("No transfer history yet")
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxHeight: .infinity)
+                BlankPanelView(symbol: "tray",
+                               title: "No transfer history yet")
             } else {
                 List {
                     if !core.transferTasks.isEmpty {
@@ -94,10 +81,11 @@ struct ReceivedFileRow: View {
     let file: ReceivedFile
 
     var body: some View {
-        HStack {
+        HStack(spacing: TransferUI.spacingS) {
             Image(systemName: "doc.fill")
-                .foregroundColor(.blue)
-            VStack(alignment: .leading) {
+                .foregroundColor(.accentColor)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: TransferUI.spacingXS) {
                 Text(file.fileName).lineLimit(1)
                 Text("\(formatBytes(file.fileSize)) • "
                      + "\(timeFormatter.string(from: file.receivedAt))")
@@ -142,13 +130,13 @@ struct TransferRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: TransferUI.spacingS) {
             icon
                 .frame(width: 20)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: TransferUI.spacingXS) {
                 Text(task.fileName)
                     .lineLimit(1)
-                HStack(spacing: 8) {
+                HStack(spacing: TransferUI.spacingS) {
                     Text(formatBytes(task.fileSize))
                     Text(task.direction == .sending ? "→" : "←")
                     if !task.peerIP.isEmpty { Text(task.peerIP) }
@@ -158,7 +146,7 @@ struct TransferRow: View {
             }
             Spacer()
             if task.status == .transferring {
-                VStack(alignment: .trailing, spacing: 2) {
+                VStack(alignment: .trailing, spacing: TransferUI.spacingXS) {
                     Text("\(Int(task.progress * 100))%")
                         .font(.caption.monospacedDigit())
                         .foregroundColor(.accentColor)
@@ -209,8 +197,8 @@ struct LogConsole: View {
                 .help("Clear logs")
                 .accessibilityLabel("Clear logs")
             }
-            .padding(.horizontal)
-            .padding(.vertical, 4)
+            .padding(.horizontal, TransferUI.spacingL)
+            .padding(.vertical, TransferUI.spacingXS)
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {

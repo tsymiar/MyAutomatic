@@ -121,7 +121,7 @@ static std::string uniqueSavePath(const std::string& path, const std::string& na
     return candidate;
 }
 
-// sendAll：循环 send 直到全部发出（send 不保证一次发完）。0 成功，-1 失败
+// 循环 send 至全部发出；0 成功，-1 失败
 static int sendAll(int sock, const void* buf, size_t len)
 {
     size_t total = 0;
@@ -133,20 +133,20 @@ static int sendAll(int sock, const void* buf, size_t len)
 #endif
         if (ret < 0) {
             if (errno == EINTR) {
-                continue;  // 被信号中断
+                continue;
             }
-            // EAGAIN = SO_SNDTIMEO 到期（对端不读），必须报错返回，continue 会忙等卡死
+            // EAGAIN = SO_SNDTIMEO 到期（对端不读），continue 会忙等卡死
             return -1;
         }
         if (ret == 0) {
-            return -1;  // send 返回 0 表示连接关闭
+            return -1;
         }
         total += (size_t)ret;
     }
     return 0;
 }
 
-// recvAll：循环 recv 直到收满（SO_RCVTIMEO 建连时已设）；返回 >0 成功 / 0 EOF / -1 超时可重试 / -2 致命错误（上层短宽限后判死）。
+// 循环 recv 至收满；>0 成功 / 0 EOF / -1 超时可重试 / -2 致命错误
 static int recvAll(int sock, void* buf, size_t len)
 {
     size_t total = 0;
@@ -157,10 +157,10 @@ static int recvAll(int sock, void* buf, size_t len)
             continue;
         }
         if (r == 0) {
-            return 0;  // EOF
+            return 0;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return -1;  // SO_RCVTIMEO 超时
+            return -1;
         }
         if (errno == EINTR) {
             continue;
@@ -195,7 +195,6 @@ void ClientSessionMgr::addSession(int sock, const std::string& ip, unsigned shor
     auto it = std::find_if(m_recent.begin(), m_recent.end(),
         [&ip](const ClientInfo& c) { return c.ip == ip; });
     if (it == m_recent.end()) {
-        // 只保留最近 20 台设备，淘汰最久未连接的条目
         if (m_recent.size() >= 20) {
             auto oldest = std::min_element(m_recent.begin(), m_recent.end(),
                 [](const ClientInfo& a, const ClientInfo& b) {
@@ -245,14 +244,16 @@ ClientSession* ClientSessionMgr::getSession(int sock)
     return nullptr;
 }
 
-void ClientSessionMgr::forEachSession(const std::function<void(ClientSession&)>& func)
+bool ClientSessionMgr::isReceivingPath(const std::string& filePath) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& pair : m_sessions) {
-        if (pair.second) {
-            func(*pair.second);
+    for (const auto& pair : m_sessions) {
+        const auto& s = pair.second;
+        if (s && s->recvFile.is_open() && s->currentFilePath == filePath) {
+            return true;
         }
     }
+    return false;
 }
 
 void ClientSessionMgr::closeAllSockets()
@@ -268,17 +269,11 @@ void ClientSessionMgr::closeAllSockets()
     }
 }
 
-size_t ClientSessionMgr::size() const
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_sessions.size();
-}
-
 std::vector<ClientInfo> ClientSessionMgr::recentClients() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<ClientInfo> out = m_recent;
-    // 在线会话补充实时传输状态：recvFile 打开中才算正在接收（完成/取消后即关闭）
+    // recvFile 打开中才算正在接收
     for (auto& c : out) {
         for (auto& pair : m_sessions) {
             const auto& s = pair.second;
@@ -373,6 +368,11 @@ int TransferEngine::createServerSocket(unsigned short port)
         return -3;
     }
 
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    }
+
     LOG_INF("TransferEngine server start listening on port %d", port);
     return sock;
 }
@@ -423,7 +423,7 @@ int TransferEngine::createClientSocket(const std::string& ip, unsigned short por
         freeaddrinfo(res);
     }
 
-    // 阻塞 connect() 在 macOS 可能挂 75s+；改用 O_NONBLOCK → connect() → poll(POLLOUT) → 还原。
+    // 阻塞 connect 在 macOS 可挂 75s+：O_NONBLOCK + poll(POLLOUT) + 还原
     int origFlags = fcntl(sock, F_GETFL, 0);
     if (origFlags < 0) {
         LOG_ERR("fcntl(F_GETFL) failed: %s", strerror(errno));
@@ -486,7 +486,8 @@ int TransferEngine::startFtfServer(unsigned short port)
     }
 
     m_serverRunning.store(true);
-    m_serverPort = port;
+    m_listenPort = port;   // 信标通告本机监听端口
+    m_serverPort = port;   // 远端端口（connectToServer 会覆写）
 
     m_serverThread = std::thread(&TransferEngine::fileServerProcess, this);
     if (m_discoveryEnabled.load()) {
@@ -503,17 +504,21 @@ void TransferEngine::closeFtfServer(const char* who)
 
     m_sessionMgr.closeAllSockets();
 
+    // shutdown 只用来唤醒 accept，close 延后到线程退出后
     if (m_serverSock >= 0) {
         shutdown(m_serverSock, SHUT_RDWR);
-        close(m_serverSock);
-        m_serverSock = -1;
     }
 
     if (m_serverThread.joinable()) {
         m_serverThread.join();
     }
 
-    // 必须等所有 clientHandler 退出再析构，否则会访问已释放的 this
+    if (m_serverSock >= 0) {
+        close(m_serverSock);
+        m_serverSock = -1;
+    }
+
+    // 必须等 clientHandler 退出再析构，否则访问已释放的 this
     {
         std::lock_guard<std::mutex> lock(m_clientThreadMutex);
         for (std::future<void>& f : m_clientFutures) {
@@ -654,7 +659,6 @@ bool TransferEngine::bindSocketToInterface(int sock) const
 void TransferEngine::setDiscoveryEnabled(bool enabled)
 {
     m_discoveryEnabled.store(enabled);
-    // 循环根据 m_broadcastRunning，即时启停线程。
     if (m_serverRunning.load()) {
         if (enabled) {
             startBroadcast();
@@ -671,7 +675,8 @@ int TransferEngine::startBroadcast()
         return 0;  // 已广播
     }
     m_announceIp = resolveBindIP();
-    m_announcePort = m_serverPort;
+    // 用本机监听端口：m_serverPort 可能已被覆写成远端端口
+    m_announcePort = m_listenPort;
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
@@ -685,6 +690,9 @@ int TransferEngine::startBroadcast()
     if (isMulticastIPv4(group)) {
         unsigned char ttl = 32;
         setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+        // 关回环：不收自己的信标
+        unsigned char loop = 0;
+        setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
         const std::string srcIp = resolveBindIP();
         struct in_addr ifAddr {};
         if (!srcIp.empty() && inet_pton(AF_INET, srcIp.c_str(), &ifAddr) == 1) {
@@ -721,11 +729,12 @@ void TransferEngine::stopBroadcast()
     if (!m_broadcastRunning.exchange(false)) {
         return;
     }
-    if (int fd = m_broadcastSock.exchange(-1); fd >= 0) {
-        close(fd);
-    }
+    // 先 join 再 close，防止 fd 复用被误写
     if (m_broadcastThread.joinable()) {
         m_broadcastThread.join();
+    }
+    if (int fd = m_broadcastSock.exchange(-1); fd >= 0) {
+        close(fd);
     }
     LOG_INF("LAN discovery beacon has stopped");
 }
@@ -736,6 +745,20 @@ void TransferEngine::broadcastLoop()
     dest.sin_family = AF_INET;
     dest.sin_port = htons(m_discoveryPort.load());
     dest.sin_addr.s_addr = m_discoveryAddr.load();
+    // 组播端点下同时保留全网广播
+    const bool alsoBroadcast = isMulticastIPv4(dest.sin_addr.s_addr);
+    struct sockaddr_in bcastDest = dest;
+    bcastDest.sin_addr.s_addr = INADDR_BROADCAST;
+
+    struct sockaddr_in subnetDest = dest;
+    bool hasSubnet = false;
+    if (!m_announceIp.empty()) {
+        struct in_addr local {};
+        if (inet_pton(AF_INET, m_announceIp.c_str(), &local) == 1) {
+            subnetDest.sin_addr.s_addr = htonl((ntohl(local.s_addr) & 0xFFFFFF00u) | 0xFFu);
+            hasSubnet = true;
+        }
+    }
 
     // 广播期间内容固定，只拼一次。
     // 格式："<MAGIC> <协议版本> <tcp端口>\n"
@@ -746,13 +769,43 @@ void TransferEngine::broadcastLoop()
     if (len > (int)sizeof(beacon) - 1) len = (int)sizeof(beacon) - 1;
     std::string payload(beacon, (size_t)len);
 
+    int burst = 3;
+    int primaryFailures = 0;
+    bool primaryUnreachable = false;
     while (m_broadcastRunning.load()) {
-        ssize_t sent = sendto(m_broadcastSock, payload.c_str(), payload.size(), 0,
-            reinterpret_cast<struct sockaddr*>(&dest), sizeof(dest));
-        if (sent < 0) {
-            LOG_DBG("broadcast sendto failed: %s", strerror(errno));
-        } else {
-            LOG_DBG("broadcast beacon sent: '%s'", payload.c_str());
+        if (!primaryUnreachable) {
+            ssize_t sent = sendto(m_broadcastSock, payload.c_str(), payload.size(), 0,
+                reinterpret_cast<struct sockaddr*>(&dest), sizeof(dest));
+            if (sent < 0) {
+                if (errno == EHOSTUNREACH || errno == ENETUNREACH || errno == ENETDOWN) {
+                    if (++primaryFailures >= 3) {
+                        LOG_WRN("beacon target unreachable: %s — using broadcast targets only",
+                            strerror(errno));
+                        primaryUnreachable = true;
+                    } else {
+                        LOG_DBG("beacon target unreachable (%d/3): %s",
+                            primaryFailures, strerror(errno));
+                    }
+                } else {
+                    LOG_DBG("broadcast sendto failed: %s", strerror(errno));
+                }
+            } else {
+                primaryFailures = 0;
+                LOG_DBG("broadcast beacon sent: '%s'", payload.c_str());
+            }
+        }
+        if (hasSubnet) {
+            sendto(m_broadcastSock, payload.c_str(), payload.size(), 0,
+                reinterpret_cast<struct sockaddr*>(&subnetDest), sizeof(subnetDest));
+        }
+        if (alsoBroadcast) {
+            sendto(m_broadcastSock, payload.c_str(), payload.size(), 0,
+                reinterpret_cast<struct sockaddr*>(&bcastDest), sizeof(bcastDest));
+        }
+        if (burst > 0) {
+            --burst;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
         }
         // 分段休眠，stopBroadcast 能及时返回
         for (int waited = 0; waited < DISCOVERY_INTERVAL_MS && m_broadcastRunning.load();
@@ -769,7 +822,6 @@ std::shared_ptr<std::atomic<bool>> TransferEngine::startDiscovery(
 {
     std::lock_guard<std::mutex> lock(m_discoveryLifecycleMutex);
     if (m_discoveryRunning.exchange(true)) {
-        // 已在监听，仅替换回调
         std::lock_guard<std::mutex> lock(m_discoveryMutex);
         m_discoveryCb = std::move(onDiscovery);
         return m_discoveryToken;
@@ -850,12 +902,12 @@ void TransferEngine::conceal(std::shared_ptr<std::atomic<bool>> token)
     if (!m_discoveryRunning.exchange(false)) {
         return;
     }
-    // 关 socket 唤醒 recvfrom，循环随即退出
-    if (int fd = m_discoverySock.exchange(-1); fd >= 0) {
-        close(fd);
-    }
+    // 先 join 再 close（500ms 超时内必退），防止 fd 复用被误读
     if (m_discoveryThread.joinable()) {
         m_discoveryThread.join();
+    }
+    if (int fd = m_discoverySock.exchange(-1); fd >= 0) {
+        close(fd);
     }
     {
         std::lock_guard<std::mutex> lock(m_discoveryMutex);
@@ -879,7 +931,8 @@ void TransferEngine::discoveryLoop(std::shared_ptr<std::atomic<bool>> token)
         socklen_t fromLen = sizeof(from);
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0,
             reinterpret_cast<struct sockaddr*>(&from), &fromLen);
-        if (n <= 0) {
+        if (n == 0) continue;  // 零长数据报：忽略
+        if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;  // SO_RCVTIMEO tick
             break;  // socket 被关（conceal）或出错
         }
@@ -940,7 +993,7 @@ void TransferEngine::disconnect()
 {
     m_connected.store(false);
 
-    // 关 fd 须持发送锁（等 sendAll 结束，防 fd 复用误发），并先 shutdown 唤醒阻塞的 recv。
+    // 关 fd 须持发送锁防复用误发；先 shutdown 唤醒阻塞 recv
     {
         std::lock_guard<std::mutex> lock(m_sendMutex);
         if (m_clientSock >= 0) {
@@ -974,6 +1027,21 @@ std::shared_ptr<std::atomic<bool>> TransferEngine::beginTransfer()
     std::lock_guard<std::mutex> lock(m_cancelMutex);
     m_activeCancel = flag;
     return flag;
+}
+
+// 记录半截文件（64 条上限），等待对端 CMD_DELETE 删除
+void TransferEngine::recordCancelledPartial(const std::string& name, const std::string& path)
+{
+    struct stat st { };
+    if (name.empty() || path.empty()
+        || stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(m_partialMutex);
+    while (m_cancelledPartials.size() >= 64) {
+        m_cancelledPartials.erase(m_cancelledPartials.begin());
+    }
+    m_cancelledPartials[name] = path;
 }
 
 int TransferEngine::deletePartialFile(const std::string& fileName)
@@ -1012,19 +1080,41 @@ void TransferEngine::fileServerProcess()
     socklen_t addrLen = sizeof(clientAddr);
 
     while (m_serverRunning.load()) {
+        // shutdown 未必唤醒 accept，通过超时poll退出
+        struct pollfd pfd {};
+        pfd.fd = m_serverSock;
+        pfd.events = POLLIN;
+        int ready = poll(&pfd, 1, 100);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            if (!m_serverRunning.load()) break;
+            LOG_ERR("poll(listen socket) failed: %s", strerror(errno));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        if (ready == 0) continue;
+        if (!m_serverRunning.load()) break;
+
         int clientSock = accept(m_serverSock, reinterpret_cast<struct sockaddr*>(&clientAddr), &addrLen);
         if (clientSock < 0) {
-            if (m_serverRunning.load()) {
-                LOG_ERR("accept() failed: %s", strerror(errno));
+            if (!m_serverRunning.load()) {
+                break;  // closeFtfServer 已关监听 socket
             }
-            break;
+            if (errno == EINTR || errno == ECONNABORTED
+                || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;  // 瞬时错误，直接重试
+            }
+            LOG_ERR("accept() failed: %s", strerror(errno));
+            // 资源类瞬时错误：稍等重试，不退出
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
         }
 
         char ipStr[INET_ADDRSTRLEN];
         unsigned short clientPort = ntohs(clientAddr.sin_port);
         inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, sizeof(ipStr));
 
-        // 非阻塞 MSG_PEEK 探测并丢弃已 abort 的连接；EAGAIN=空闲正常，不消耗已到达的数据。
+        // MSG_PEEK 探测并丢弃已 abort 的连接；EAGAIN=空闲，不消耗数据
         int probeFlags = fcntl(clientSock, F_GETFL, 0);
         if (probeFlags >= 0) {
             fcntl(clientSock, F_SETFL, probeFlags | O_NONBLOCK);
@@ -1112,7 +1202,7 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
 
     std::string statusPrefix = "[" + clientIp + ":" + std::to_string(clientPort) + "] ";
 
-    // ENOTCONN/EBADF：连接已死且重试不自愈，默认短宽限后判死；指数退避久占线程，仅作 UI 可选项。
+    // ENOTCONN/EBADF 重试不自愈，短宽限后判死；指数退避久占线程，仅作可选项
     static constexpr int ENOTCONN_RETRY_MAX = 3;
     static constexpr int ENOTCONN_RETRY_DELAY_US = 20000;
     static constexpr int BACKOFF_RETRY_MAX = 16;
@@ -1128,7 +1218,7 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
         int ret = recvAll(sock, &header, sizeof(header));
         if (ret <= 0) {
             if (ret == -1) {
-                // 空闲连接每 5s 到此一次，仅 DEBUG；回到 while 复查 m_serverRunning
+                // 空闲连接每 5s 唤醒一次，仅 DEBUG
                 LOG_DBG("%s recv header timeout (%dms) — retry", statusPrefix.c_str(), RECV_POLL_TIMEOUT_MS);
                 enotconnRetries = 0;  // 超时后重置 ENOTCONN 计数器
                 continue;
@@ -1159,13 +1249,12 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
                 LOG_INF("%s recv header: EOF — client disconnected (fd=%d)",
                     statusPrefix.c_str(), sock);
             } else {
-                // 详细错误已由 recvAll 内部记录，或 ENOTCONN 重试耗尽
                 LOG_WRN("%s recv header failed: ret=%d (fd=%d) — see recvAll log above",
                     statusPrefix.c_str(), ret, sock);
             }
             break;
         }
-        enotconnRetries = 0;  // 成功收到数据，重置计数器
+        enotconnRetries = 0;
 
         headerToHost(header);
 
@@ -1180,7 +1269,7 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
         }
         switch (header.cmd) {
         case CMD_REQUEST: {
-            // fileNameLen 必须校验：伪造超大长度会打爆内存（DoS）
+            // 校验 fileNameLen，防伪造长度打爆内存
             if (header.fileNameLen == 0 || header.fileNameLen > MAX_FILE_NAME_LEN) {
                 LOG_ERR("%s invalid fileNameLen=%u (max %u) — closing",
                     statusPrefix.c_str(), header.fileNameLen, MAX_FILE_NAME_LEN);
@@ -1209,6 +1298,19 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
             if (header.event == FT_EVT_REQUEST_PULL) {
                 // safeName 已剥掉路径成分，只允许取 m_savePath 下的普通文件
                 std::string filePath = normalizeDir(savePath()) + safeName;
+
+                // 路径正被另一个会话写入时内容尚未落盘，按不存在拒绝，避免把半截文件发出
+                if (m_sessionMgr.isReceivingPath(filePath)) {
+                    LOG_WRN("%s pull request rejected: %s is still being received",
+                        statusPrefix.c_str(), safeName.c_str());
+                    FileHeader busy{ };
+                    fillHeader(busy, CMD_RESPONSE);
+                    if (sendHeader(sock, busy) < 0) {
+                        LOG_ERR("%s sendHeader(pull busy) failed — closing", statusPrefix.c_str());
+                        session->active.store(false);
+                    }
+                    break;
+                }
 
                 FileHeader resp{ };
                 fillHeader(resp, CMD_RESPONSE);
@@ -1255,13 +1357,13 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
             }
 
             if (m_progressCallback) {
-                m_progressCallback(0, header.fileSize, statusPrefix + "Receiving: " + fileName,
+                m_progressCallback(0, header.fileSize, statusPrefix + "Receiving: " + safeName,
                     FT_EVT_RECEIVE_START);
             }
             break;
         }
         case CMD_DATA: {
-            // 校验在落盘前完成：拒绝超大分片可避免按伪造长度分配 GB 级缓冲。
+            // 落盘前校验，防伪造长度分配 GB 级缓冲
             if (header.chunkSize == 0 || header.chunkSize > MAX_CHUNK_SIZE
                 || header.currentChunk >= header.chunkCount
                 || header.fileSize != session->pendingFileSize
@@ -1289,20 +1391,22 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
 
             if (!session->recvFile.is_open()) {
                 std::string filePath = uniqueSavePath(savePath(), session->pendingFileName);
+                // 先记录路径再打开文件，使并发拉取期间也可被识别占用
+                session->currentFilePath = filePath;
 
                 session->recvFile.open(filePath, std::ios::binary | std::ios::trunc);
                 if (!session->recvFile.is_open()) {
                     // 本片数据仍在 socket 里，继续循环会把数据当下一个头解析。
                     LOG_ERR("%s failed to open file %s — closing session",
                         statusPrefix.c_str(), filePath.c_str());
+                    session->currentFilePath.clear();
                     session->active.store(false);
                     break;
                 }
-                session->currentFilePath = filePath;
                 LOG_INF("%s receiving: %s", statusPrefix.c_str(), filePath.c_str());
             }
 
-            // 按剩余字节数算片大小：空文件时 % 会空等分片，越界时 % 的偏移对不上会写坏文件。
+            // 按剩余字节算片大小：空文件不空等，越界不写坏文件
             uint64_t remain = (header.fileSize > offset) ? (header.fileSize - offset) : 0;
             uint32_t dataSize = (remain > header.chunkSize) ? header.chunkSize : (uint32_t)remain;
 
@@ -1331,7 +1435,8 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
                     session->active.store(false);
                     break;
                 }
-                session->transSize += r;
+                // C++17 没有 atomic 的 operator+=，用 fetch_add
+                session->transSize.fetch_add(r, std::memory_order_relaxed);
 
                 // 每增加 1% 打印一次进度，避免逐分片刷屏
                 if (header.fileSize > 0) {
@@ -1369,6 +1474,31 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
             break;
         }
         case CMD_COMPLETE: {
+            // 未收满不算完成：发送端中止也会发 COMPLETE，按取消处理
+            const bool sizeOk = header.transSize == header.fileSize
+                && session->transSize == header.fileSize;
+            if (!sizeOk) {
+                LOG_ERR("%s COMPLETE size mismatch: sender %llu / received %llu / file %llu "
+                    "— treating as cancelled",
+                    statusPrefix.c_str(), (unsigned long long)header.transSize,
+                    (unsigned long long)session->transSize,
+                    (unsigned long long)header.fileSize);
+                if (session->recvFile.is_open()) {
+                    session->recvFile.close();
+                }
+                struct stat pst { };
+                if (!session->currentFilePath.empty() &&
+                    stat(session->currentFilePath.c_str(), &pst) == 0 && S_ISREG(pst.st_mode)) {
+                    recordCancelledPartial(session->pendingFileName, session->currentFilePath);
+                }
+                if (m_progressCallback) {
+                    m_progressCallback(session->transSize, header.fileSize,
+                        statusPrefix + "Transfer cancelled", FT_EVT_TRANSFER_CANCELLED);
+                }
+                session->currentFilePath.clear();
+                break;
+            }
+
             LOG_INF("%s TransferEngine complete: %llu bytes",
                 statusPrefix.c_str(), (unsigned long long)header.transSize);
 
@@ -1377,7 +1507,7 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
             }
 
             if (m_progressCallback) {
-                // "|" 后带真实落盘路径：同名文件会带序号，上层自己拼的路径不一定存在
+                // "|" 后带真实落盘路径：同名带序号，上层拼的路径不一定存在
                 std::string status = statusPrefix + "Transfer complete!";
                 if (!session->currentFilePath.empty()) {
                     status += "|" + session->currentFilePath;
@@ -1395,12 +1525,7 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
             }
 
             // 记录半截文件，等待对端 CMD_DELETE 精确删除
-            struct stat st { };
-            if (!session->currentFilePath.empty() &&
-                stat(session->currentFilePath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-                std::lock_guard<std::mutex> lock(m_partialMutex);
-                m_cancelledPartials[session->pendingFileName] = session->currentFilePath;
-            }
+            recordCancelledPartial(session->pendingFileName, session->currentFilePath);
 
             if (m_progressCallback) {
                 // 上报已接收的字节数：传 0 会让 UI 进度条回退到起点
@@ -1410,7 +1535,6 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
             break;
         }
         case CMD_DELETE: {
-            // 与 CMD_REQUEST 相同的文件名校验与读取
             if (header.fileNameLen == 0 || header.fileNameLen > MAX_FILE_NAME_LEN) {
                 LOG_ERR("%s invalid fileNameLen=%u (max %u) — closing",
                     statusPrefix.c_str(), header.fileNameLen, MAX_FILE_NAME_LEN);
@@ -1554,9 +1678,16 @@ int TransferEngine::sendSliceData(int sock, const std::string& filePath, uint64_
             uint32_t dataSize = (remain > chunkSize) ? chunkSize : (uint32_t)remain;
             file.read(buffer.data(), dataSize);
             bytesRead = file.gcount();
+            if ((uint64_t)bytesRead < dataSize) {
+                // 读盘短读：不能当成功发出
+                LOG_ERR("short read at chunk %u/%u (%lld/%u bytes)",
+                    i, chunkCount, (long long)bytesRead, dataSize);
+                ret = -4;
+                break;
+            }
         }
 
-        // 头与数据须在同一临界区发出：否则并发命令插到中间会让服务端把命令头当文件数据读入。
+        // 头与数据同一临界区发出，否则服务端会把命令头当文件数据读入
         FileHeader netHeader = header;
         headerToNet(netHeader);
         {
@@ -1609,6 +1740,22 @@ int TransferEngine::sendSliceData(int sock, const std::string& filePath, uint64_
     }
     if (ret < 0) return ret;  // 发送失败：不发 COMPLETE，避免对端把半截文件当成功
 
+    // runFlag 提前清零导致未发满：改发 CMD_CANCEL 而非 COMPLETE
+    if (totalSent < (uint64_t)fileSize) {
+        FileHeader cancel{ };
+        fillHeader(cancel, CMD_CANCEL);
+        cancel.fileSize = fileSize;
+        cancel.transSize = totalSent;
+        cancel.event = FT_EVT_TRANSFER_CANCELLED;
+        sendHeader(sock, cancel);  // 尽力而为：对端可能已不在线
+        if (m_progressCallback) {
+            m_progressCallback(totalSent, fileSize, "Send cancelled", FT_EVT_TRANSFER_CANCELLED);
+        }
+        LOG_ERR("sendSliceData: aborted at %llu/%llu (connection closed mid-transfer)",
+            (unsigned long long)totalSent, (unsigned long long)fileSize);
+        return -2;
+    }
+
     FileHeader complete{ };
     fillHeader(complete, CMD_COMPLETE);
     complete.fileSize = fileSize;
@@ -1644,9 +1791,14 @@ int TransferEngine::postLocalFile(const std::string& filePath)
 
     size_t pos = filePath.find_last_of("/\\");
     std::string fileName = (pos != std::string::npos) ? filePath.substr(pos + 1) : filePath;
+    if (fileName.size() > MAX_FILE_NAME_LEN) {
+        // 对端会直接断连，提前报错
+        LOG_ERR("postLocalFile: file name too long (%zu > %d)", fileName.size(), MAX_FILE_NAME_LEN);
+        return -7;
+    }
     LOG_INF("postLocalFile: [%s] size=%llu bytes", fileName.c_str(), (unsigned long long)fileSize);
 
-    // header + filename 须持锁按序发出：并发数据插入会令服务端按 64 字节头 + fileNameLen 解析错位。
+    // header + filename 持锁按序发出，否则服务端解析错位
     FileHeader header{ };
     fillHeader(header, CMD_REQUEST);
     header.fileNameLen = (uint32_t)fileName.size();
@@ -1660,10 +1812,12 @@ int TransferEngine::postLocalFile(const std::string& filePath)
         std::lock_guard<std::mutex> lock(m_sendMutex);
         if (sendAll(m_clientSock, &netHeader, sizeof(netHeader)) < 0) {
             LOG_ERR("sendAll(header) failed: %s", strerror(errno));
+            disconnect();  // 协议流已错位，断开重连
             return -5;
         }
         if (sendAll(m_clientSock, fileName.c_str(), fileName.size()) < 0) {
             LOG_ERR("sendAll(filename) failed: %s", strerror(errno));
+            disconnect();
             return -6;
         }
     }
@@ -1671,6 +1825,7 @@ int TransferEngine::postLocalFile(const std::string& filePath)
     FileHeader response{ };
     if (recvHeader(m_clientSock, response) < 0 || response.cmd != CMD_RESPONSE) {
         LOG_ERR("recvHeader() failed: no response from server");
+        disconnect();
         return -3;
     }
 
@@ -1686,6 +1841,10 @@ int TransferEngine::requestFile(const std::string& ip, unsigned short port, cons
     if (fileName.empty()) {
         LOG_ERR("requestFile: empty fileName");
         return -1;
+    }
+    if (fileName.size() > MAX_FILE_NAME_LEN) {
+        LOG_ERR("requestFile: file name too long (%zu > %d)", fileName.size(), MAX_FILE_NAME_LEN);
+        return -6;
     }
     auto cancelFlag = beginTransfer();
 
@@ -1706,10 +1865,12 @@ int TransferEngine::requestFile(const std::string& ip, unsigned short port, cons
         std::lock_guard<std::mutex> lock(m_sendMutex);
         if (sendAll(m_clientSock, &netHeader, sizeof(netHeader)) < 0) {
             LOG_ERR("sendAll(header) failed: %s", strerror(errno));
+            disconnect();  // 协议流已错位，断开重连
             return -2;
         }
         if (sendAll(m_clientSock, fileName.c_str(), fileName.size()) < 0) {
             LOG_ERR("sendAll(filename) failed: %s", strerror(errno));
+            disconnect();
             return -3;
         }
     }
@@ -1717,6 +1878,7 @@ int TransferEngine::requestFile(const std::string& ip, unsigned short port, cons
     FileHeader response{ };
     if (recvHeader(m_clientSock, response) < 0 || response.cmd != CMD_RESPONSE) {
         LOG_ERR("recvHeader() failed: no response from server");
+        disconnect();
         return -4;
     }
     // 接受由 RESP_ACCEPT 明确标记；fileSize 为 0 且没有标记即视为拒绝。

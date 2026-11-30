@@ -87,8 +87,9 @@ struct ClientSession {
     unsigned short clientPort;
     std::ofstream recvFile;           // 接收文件流
     std::string pendingFileName;      // 待接收文件名
-    uint64_t pendingFileSize;         // 待接收文件大小
-    uint64_t transSize;               // 已传输大小
+    // clientHandler 写、锁外读：用原子
+    std::atomic<uint64_t> pendingFileSize;  // 待接收文件大小
+    std::atomic<uint64_t> transSize;        // 已传输大小
     std::atomic<bool> active;         // 会话是否活跃
     std::string currentFilePath;      // 本次实际落盘的完整路径（完成后回传给 UI）
     std::vector<char> chunkBuf;       // 分片接收缓冲，跨分片复用避免每片重新分配
@@ -96,13 +97,13 @@ struct ClientSession {
     ClientSession() : sock(-1), clientPort(0), pendingFileSize(0), transSize(0), active(false) {}
 };
 
-// 设备快照：短连接断开后仍保留最近一次连接记录，UI 才能稳定显示设备
+// 短连接断开后保留最近记录，UI 才能稳定显示设备
 struct ClientInfo {
     std::string ip;
     unsigned short port = 0;
     bool online = false;
     uint64_t lastSeenMs = 0;
-    // 会话正在接收的文件与进度；file 为空表示空闲（以 recvFile 是否打开为准，完成/取消后即关闭）
+    // 传输中的文件与进度；file 为空表示空闲（recvFile 打开中才算接收）
     std::string transferringFile;
     uint64_t transferredBytes = 0;
     uint64_t totalBytes = 0;
@@ -113,12 +114,11 @@ public:
     void addSession(int sock, const std::string& ip, unsigned short port);
     void removeSession(int sock);
     ClientSession* getSession(int sock);
-    void forEachSession(const std::function<void(ClientSession&)>& func);
+    // 拉取时判断目标路径是否正被写入
+    bool isReceivingPath(const std::string& filePath) const;
     void closeAllSockets();
-    size_t size() const;
-    // 按最近连接时间倒序返回设备快照（在线与最近离线均包含）
     std::vector<ClientInfo> recentClients() const;
-    // 快照条目数（m_recent 大小）；调用方按它分配快照缓冲，用会话数会截断离线条目
+    // 快照条数（含离线设备）；调用方按它分配缓冲，用会话数会截断
     size_t recentCount() const;
 
 private:
@@ -136,15 +136,14 @@ public:
     static constexpr uint16_t CMD_CANCEL = 5;  // 传输取消
     static constexpr uint16_t CMD_DELETE = 6;  // 删除对端取消传输残留的半截文件
 
-    // CMD_RESPONSE.event 的接受标记：空文件也能通过 event 明确表示接受。
+    // RESP_ACCEPT 明确标记接受，空文件也能通过
     static constexpr uint8_t RESP_ACCEPT = 1;
 
-    // 256KB：局域网下 64KB 分片会被逐片 RTT/ACK 限住吞吐；chunkSize 为 32 位，上限充足
+    // 256KB 分片：64KB 会被逐片 RTT/ACK 限住吞吐
     static constexpr uint32_t MAX_CHUNK_SIZE = 256 * 1024;
     static constexpr uint16_t DEFAULT_PORT = 8800;
 
-    // LAN discovery: the server beacons its TCP port so peers need no manual IP
-    // entry. DISCOVERY_PORT is the default UDP beacon port.
+    // Default UDP beacon port; peers need no manual IP entry.
     static constexpr uint16_t DISCOVERY_PORT = 8801;
     static constexpr int DISCOVERY_INTERVAL_MS = 3000;
     static constexpr const char* DISCOVERY_MAGIC = "FTF-DISCOVER";
@@ -160,23 +159,19 @@ public:
     int startFtfServer(unsigned short port = DEFAULT_PORT);
     void closeFtfServer(const char* who = NULL);
 
-    // LAN discovery (beacon broadcast + peer listener).
-    // startBroadcast() is driven automatically by startFtfServer(); exposed so the UI can toggle it.
+    // Started with the server; exposed so the UI can toggle it.
     int startBroadcast();
     void stopBroadcast();
     bool isBroadcasting() const { return m_broadcastRunning.load(); }
     void setDiscoveryEnabled(bool enabled);
     bool isDiscoveryEnabled() const { return m_discoveryEnabled.load(); }
-    // Pin the beacon broadcast / discovery listener to a named interface
-    // (e.g. "en0", "eth0", "wlan0"). Empty = auto. Set before starting.
+    // Pin LAN traffic to an interface (e.g. en0); empty = auto. Set before start.
     void setBindInterface(const std::string& ifname);
-    // Endpoint: empty = broadcast, 224.x-239.x = multicast, port 0 = default.
-    // Restart active endpoints to apply. default: 255.255.255.255:8801.
+    // Empty = broadcast, 224.x-239.x = multicast, port 0 = default. Restart to apply.
     bool setDiscoveryEndpoint(const std::string& address, uint16_t port);
-    // Resolve the primary LAN IPv4 address (en0 / Ethernet / WiFi); "" on failure.
+    // Primary LAN IPv4 address (en0 / Ethernet / WiFi); "" on failure.
     static std::string resolveLocalIP();
-    // Listen for peer beacons. onDiscovery is invoked (arbitrary thread) with the
-    // peer's LAN IP and TCP port. Returns a token; pass to conceal() to end.
+    // Callback runs on an arbitrary thread with peer IP and TCP port. Token ends the listener.
     std::shared_ptr<std::atomic<bool>> startDiscovery(
         std::function<void(const std::string& ip, unsigned short port)> onDiscovery);
     void conceal(std::shared_ptr<std::atomic<bool>> token);
@@ -184,27 +179,30 @@ public:
     int connectToServer(const std::string& ip, unsigned short port);
     void disconnect();
 
-    // 取消当前传输，下个分片边界生效：发送侧向对端发 CMD_CANCEL 令其清理；拉取侧本端停止落盘。
+    // 下个分片边界生效：push 发 CMD_CANCEL 清理对端，pull 本端停止落盘
     void cancelTransfer();
 
-    // 请对端删除取消残留的半截文件（按原名匹配）；只删 CMD_CANCEL 记录过的路径，无记录则忽略。
+    // 请求对端删除取消残留；只删 CMD_CANCEL 记录过的路径
     int deletePartialFile(const std::string& fileName);
+
+    // 记录半截文件（64 条上限）；非常规文件忽略
+    void recordCancelledPartial(const std::string& name, const std::string& path);
 
     void setSavePath(const std::string& path);
     void setProgressCallback(ProgressCallback callback);
 
-    // ENOTCONN 重试：true=指数退避（≤16 次、翻倍、约 655s）；false=默认 3×20ms 宽限后关闭，UI 可切换。
+    // ENOTCONN 重试：true=指数退避（≤16 次，约 655s）；false=3×20ms 后关闭
     void setBackoffEnabled(bool enabled);
     bool isBackoffEnabled() const { return m_backoffEnabled.load(); }
 
     int postLocalFile(const std::string& filePath);
 
-    // 拉取模式：连对端取回文件并阻塞至完成；对端仅在 m_savePath 找同名普通文件，找不到本端返回 -5。
+    // 阻塞取回文件；对端仅在 savePath 找同名普通文件，找不到返回 -5
     int requestFile(const std::string& ip, unsigned short port, const std::string& fileName);
 
     bool isConnected() const { return m_connected.load(); }
     bool isServerRunning() const { return m_serverRunning.load(); }
-    // 与 getClients() 同源：快照条数（含离线设备），而非当前活跃会话数
+    // 快照条数（含离线设备），非活跃会话数
     int getClientCount() const { return (int)m_sessionMgr.recentCount(); }
     std::vector<ClientInfo> getClients() const { return m_sessionMgr.recentClients(); }
 
@@ -215,24 +213,22 @@ private:
     void fileServerProcess();
     void clientHandler(int sock, const std::string& clientIp, unsigned short clientPort);
 
-    // 停止条件：push 用 m_connected，服务端代发用 session->active；cancelFlag 按传输独立，代发传 nullptr 不消费客户端取消。
+    // 停止条件：push 用 m_connected，服务端代发用 session->active；代发不消费客户端取消
     int sendSliceData(int sock, const std::string& filePath, uint64_t fileSize,
         const std::atomic<bool>& runFlag,
         std::shared_ptr<std::atomic<bool>> cancelFlag);
-    // 拉取模式的客户端接收循环：与服务端 CMD_DATA 相同的分片语义落盘
     int receivePullData(int sock, const std::string& fileName, uint64_t fileSize,
         std::shared_ptr<std::atomic<bool>> cancelFlag);
-    // 为一次客户端传输创建独立取消标志；weak_ptr 不延寿，传输结束即自动过期。
+    // 每次传输独立取消标志；weak_ptr 不延寿
     std::shared_ptr<std::atomic<bool>> beginTransfer();
     int sendHeader(int sock, const void* data, size_t len);
     int sendHeader(int sock, const FileHeader& header);
     int recvHeader(int sock, FileHeader& header);
 
-    // LAN discovery background loops (run on their own threads).
     void broadcastLoop();
     void discoveryLoop(std::shared_ptr<std::atomic<bool>> token);
 
-    // Interface pinning: pick/announce the address and bind a socket to m_bindInterface.
+    // Select/announce the address and bind the socket to m_bindInterface.
     std::string resolveBindIP() const;
     std::string bindInterfaceSnapshot() const;
     static std::string interfaceIPv4(const std::string& ifname);
@@ -248,16 +244,14 @@ private:
     std::atomic<bool> m_connected;
     std::atomic<bool> m_backoffEnabled;  // ENOTCONN 是否走指数退避（默认 false）
 
-    // LAN discovery: beacon broadcast is on by default; the UI can toggle it.
     std::atomic<bool> m_discoveryEnabled{ true };
     std::atomic<bool> m_broadcastRunning{ false };
     std::thread m_broadcastThread;
     std::atomic<int> m_broadcastSock{ -1 };
-    std::string m_announceIp;        // LAN IP advertised in the beacon
+    std::string m_announceIp;        // LAN IP in the beacon
     unsigned short m_announcePort{ 0 };
     std::mutex m_broadcastMutex;     // serializes start/stopBroadcast
 
-    // Discovery listener (client side): receives peer beacons on the configured port.
     std::atomic<bool> m_discoveryRunning{ false };
     std::thread m_discoveryThread;
     std::atomic<int> m_discoverySock{ -1 };
@@ -266,24 +260,24 @@ private:
     std::shared_ptr<std::atomic<bool>> m_discoveryToken;
     std::mutex m_discoveryLifecycleMutex;   // serializes startDiscovery/conceal
 
-    // Optional interface to pin LAN broadcast/discovery to ("" = auto).
+    // Interface for LAN traffic ("" = auto).
     std::string m_bindInterface;
     mutable std::mutex m_bindMutex;   // guards m_bindInterface
 
-    // Beacon destination (network order) and UDP port; read by each loop at start.
+    // Beacon destination (network order) and UDP port, read at loop start.
     std::atomic<uint32_t> m_discoveryAddr{ INADDR_BROADCAST };
     std::atomic<uint16_t> m_discoveryPort{ DISCOVERY_PORT };
 
-    // 每次客户端传输一个独立标志，避免服务端并发代发互相消费，也避免新传输清掉刚发出的取消。
+    // 每次传输独立标志，避免并发代发互相消费或新传输清掉刚发出的取消
     std::mutex m_cancelMutex;
     std::weak_ptr<std::atomic<bool>> m_activeCancel;
 
-    // CMD_CANCEL 时记录的半截文件：原始文件名 -> 磁盘完整路径，等待对端 CMD_DELETE
+    // CMD_CANCEL 记录的半截文件：原名 -> 落盘路径，等 CMD_DELETE
     std::map<std::string, std::string> m_cancelledPartials;
     std::mutex m_partialMutex;
 
     std::thread m_serverThread;
-    // 每客户端一个异步任务；结束的任务在 accept 新连接时回收，避免长期运行的 server 堆积线程对象。
+    // 每客户端一个异步任务；结束任务在 accept 时回收，避免长期运行堆积
     std::vector<std::future<void>> m_clientFutures;
 
     std::mutex m_sendMutex;
@@ -292,7 +286,8 @@ private:
 
     std::string m_savePath;
     std::string m_serverIp;
-    unsigned short m_serverPort;
+    unsigned short m_serverPort;      // 客户端视角：当前连接的远端端口
+    unsigned short m_listenPort{0};   // 服务端视角：本机监听端口（信标通告用）
 
     ThreadSafeProgressCallback m_progressCallback;
 

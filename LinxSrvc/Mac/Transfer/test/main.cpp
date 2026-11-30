@@ -13,7 +13,7 @@
 //   -i <iface> pins the LAN beacon broadcast (serve) or discovery listener
 //   (discover) to a named interface (e.g. en0 / eth0). Omit for auto.
 //   -g <addr> group/UDP address; -u (serve) / -p (discover) UDP port.
-//   Omit for 255.255.255.255:8801.
+//   Omit for 239.255.88.1:8801.
 
 #include "TransferBridge.h"
 
@@ -253,7 +253,7 @@ static int cmd_discover(int argc, char** argv, int i)
         return 1;
     }
     printf("Listening for LAN beacons on %s:udp/%u. Ctrl+C to stop.\n",
-        address ? address : "255.255.255.255", port ? (unsigned)port : 8801u);
+        address ? address : "239.255.88.1", port ? (unsigned)port : 8801u);
     fflush(stdout);
 
     while (!g_stop) {

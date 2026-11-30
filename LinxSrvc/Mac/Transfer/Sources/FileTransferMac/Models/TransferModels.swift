@@ -15,7 +15,6 @@ struct TransferTask: Identifiable, Equatable {
     let peerIP: String
     var bytesTransferred: UInt64 = 0
     var status: TransferStatus = .pending
-    var startTime: Date = Date()
 
     enum Direction: String { case sending, receiving }
     enum TransferStatus: String {
@@ -24,26 +23,6 @@ struct TransferTask: Identifiable, Equatable {
 
     var progress: Double {
         fileSize > 0 ? Double(bytesTransferred) / Double(fileSize) : 0
-    }
-
-    var formattedProgress: String {
-        String(format: "%.1f%%", progress * 100)
-    }
-
-    var formattedSpeed: String {
-        let elapsed = Date().timeIntervalSince(startTime)
-        guard elapsed > 0, bytesTransferred > 0 else { return "--" }
-        let bps = Double(bytesTransferred) / elapsed
-        if bps > 1_000_000 { return String(format: "%.1f MB/s", bps / 1_000_000) }
-        if bps > 1_000 { return String(format: "%.1f KB/s", bps / 1_000) }
-        return String(format: "%.0f B/s", bps)
-    }
-
-    var formattedSize: String {
-        if fileSize > 1_000_000_000 { return String(format: "%.2f GB", Double(fileSize) / 1_000_000_000) }
-        if fileSize > 1_000_000 { return String(format: "%.2f MB", Double(fileSize) / 1_000_000) }
-        if fileSize > 1_000 { return String(format: "%.2f KB", Double(fileSize) / 1_000) }
-        return "\(fileSize) B"
     }
 
     // No custom ==: SwiftUI diffs fields; an id-only == would hide changed-progress rows.
@@ -65,6 +44,7 @@ struct DiscoveredServer: Identifiable, Equatable {
     let ip: String
     let port: UInt16
     var lastSeen: Date
+    var isStale = false
 }
 
 /// Server-side device snapshot. A short-lived connection stays listed as

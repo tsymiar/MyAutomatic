@@ -22,17 +22,17 @@ struct ClientView: View {
     // MARK: - Header
 
     private var header: some View {
-        VStack(spacing: 8) {
-            HStack {
+        VStack(spacing: TransferUI.spacingS) {
+            HStack(spacing: TransferUI.spacingS) {
                 Image(systemName: core.isConnected ? "arrow.up.circle.fill" : "arrow.up.circle")
-                    .font(.largeTitle)
+                    .font(.system(size: TransferUI.headerIconSize, weight: .semibold))
                     .foregroundColor(core.isConnected ? .orange : .secondary)
                 Text("Send Files to Device")
                     .font(.title2.bold())
                 Spacer()
             }
 
-            HStack {
+            HStack(spacing: TransferUI.spacingS) {
                 Text("Target IP:")
                     .foregroundColor(.secondary)
                 MacTextField(text: $core.targetIP, placeholder: "192.168.x.x",
@@ -65,6 +65,7 @@ struct ClientView: View {
             .buttonStyle(.borderedProminent)
             // Disable disconnect while sending: destroying an engine blocked in ft_send_file is use-after-free.
             .disabled(core.isBusy)
+            .frame(minWidth: 140)
         } else {
             Button {
                 connect()
@@ -73,6 +74,7 @@ struct ClientView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(core.targetIP.isEmpty || core.isConnecting)
+            .frame(minWidth: 140)
             .accessibilityLabel("Connect")
         }
     }
@@ -80,17 +82,17 @@ struct ClientView: View {
     // MARK: - Status bar
 
     private var statusBar: some View {
-        HStack {
+        HStack(spacing: TransferUI.spacingS) {
             Image(systemName: core.isConnected ? "checkmark.circle.fill" : "xmark.circle")
-                .font(.title3)
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundColor(core.isConnected ? .green : .secondary)
             Text(shortTransferStatus(core.status.client))
                 .font(.caption)
                 .foregroundColor(.secondary)
             Spacer()
         }
-        .padding(.horizontal)
-        .padding(.vertical, 6)
+        .padding(.horizontal, TransferUI.spacingL)
+        .padding(.vertical, TransferUI.spacingS)
     }
 
     // MARK: - Content
@@ -120,9 +122,11 @@ struct ClientView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.title3)
                                 .foregroundColor(.red)
+                                .frame(width: 30, height: 30)
+                                .background(Circle().fill(Color.red.opacity(0.12)))
                         }
                         .buttonStyle(.plain)
-                        .padding(.trailing)
+                        .padding(.trailing, TransferUI.spacingM)
                         .help("Cancel the ongoing transfer")
                         .accessibilityLabel("Cancel transfer")
                     } else {
@@ -133,9 +137,11 @@ struct ClientView: View {
                             Image(systemName: "trash.fill")
                                 .font(.title3)
                                 .foregroundColor(.red)
+                                .frame(width: 30, height: 30)
+                                .background(Circle().fill(Color.red.opacity(0.12)))
                         }
                         .buttonStyle(.plain)
-                        .padding(.trailing)
+                        .padding(.trailing, TransferUI.spacingM)
                         .help("Delete partial files left on the peer")
                         .accessibilityLabel("Delete partial files on peer")
                     }
@@ -151,15 +157,17 @@ struct ClientView: View {
 
     private var dropZone: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: TransferUI.cornerRadius)
                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 4]))
                 .foregroundColor(isDragging ? .accentColor : .secondary.opacity(0.4))
                 .background(
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(isDragging ? Color.accentColor.opacity(0.08) : Color.clear)
+                    RoundedRectangle(cornerRadius: TransferUI.cornerRadius)
+                        .fill(isDragging
+                              ? Color.accentColor.opacity(0.10)
+                              : Color(nsColor: .controlBackgroundColor).opacity(0.35))
                 )
 
-            VStack(spacing: 12) {
+            VStack(spacing: TransferUI.spacingM) {
                 Image(systemName: "doc.badge.plus")
                     .font(.system(size: 36))
                     .foregroundColor(.secondary)
@@ -188,7 +196,7 @@ struct ClientView: View {
     // MARK: - Pull from peer
 
     private var pullSection: some View {
-        HStack {
+        HStack(spacing: TransferUI.spacingS) {
             Image(systemName: "arrow.down.doc")
                 .foregroundColor(.secondary)
             Text("Remote file:")
@@ -206,11 +214,12 @@ struct ClientView: View {
                       || pullFileName.trimmingCharacters(in: .whitespaces).isEmpty)
             Spacer()
         }
-        .padding(.horizontal)
+        .padding(.horizontal, TransferUI.spacingL)
+        .padding(.bottom, TransferUI.spacingM)
     }
 
     private var idleContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: TransferUI.spacingM) {
             // Multicast listening toggle. The client's status row intentionally shows
             // only connection state (not the server's broadcast status); here the panel
             // owns its own "listening" control distinct from the server side.
@@ -226,8 +235,8 @@ struct ClientView: View {
                 Button {
                     core.discoverPeers.toggle()
                 } label: {
-                    Label(core.discoverPeers ? "Stop listening" : "Start listening",
-                          systemImage: core.discoverPeers ? "stop.circle" : "play.circle")
+                    Label(core.discoverPeers ? "Pause listening" : "Start listening",
+                          systemImage: core.discoverPeers ? "pause.circle" : "play.circle")
                 }
                 .controlSize(.small)
             }
@@ -238,21 +247,22 @@ struct ClientView: View {
                 Divider()
             }
 
-            VStack(alignment: .center, spacing: 20) {
-                Image(systemName: "arrow.up.doc")
-                    .font(.system(size: 48))
-                    .foregroundColor(.secondary)
-                Text("Connect to a device, then drop files here.")
-                    .foregroundColor(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(maxHeight: .infinity)
+            BlankPanelView(symbol: "arrow.up.doc",
+                           title: "Connect to a device, then drop files here.")
         }
     }
 
-    // MARK: - Actions
+}
 
-    private func connect() {
+// MARK: - Actions
+
+private extension ClientView {
+    func connect() {
+        guard !core.targetIP.trimmingCharacters(in: .whitespaces).isEmpty else {
+            core.status.client = "Enter the target IP first"
+            core.appendLog("ERROR: \(core.status.client)")
+            return
+        }
         guard let port = UInt16(core.targetPort), port > 0 else {
             core.status.client = "Invalid port number: \(core.targetPort)"
             core.appendLog("ERROR: \(core.status.client)")
@@ -261,18 +271,25 @@ struct ClientView: View {
         core.connect(to: core.targetIP, port: port)
     }
 
-    private func handleDrop(_ providers: [NSItemProvider]) {
+    func handleDrop(_ providers: [NSItemProvider]) {
         for provider in providers {
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 guard let url else { return }
                 DispatchQueue.main.async {
+                    // folders cannot be sent.
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+                       isDir.boolValue {
+                        core.appendLog("Skipped folder: \(url.lastPathComponent)")
+                        return
+                    }
                     core.postLocalFile(url.path)
                 }
             }
         }
     }
 
-    private func pickAndSendFiles() {
+    func pickAndSendFiles() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -299,14 +316,14 @@ private struct DiscoveredPeersView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: TransferUI.spacingS) {
                     ForEach(core.discoveredServers) { server in
                         Button {
                             core.connect(to: server.ip, port: server.port)
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: TransferUI.spacingS) {
                                 Image(systemName: "network")
-                                    .foregroundColor(.green)
+                                    .foregroundColor(server.isStale ? .secondary : .green)
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(server.ip)
                                         .font(.system(.body, design: .monospaced))
@@ -315,10 +332,11 @@ private struct DiscoveredPeersView: View {
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                Label("Connect", systemImage: "link")
+                                Label(server.isStale ? "Offline" : "Connect", systemImage: "link")
                                     .font(.caption)
+                                    .foregroundColor(server.isStale ? .secondary : .blue)
                             }
-                            .foregroundColor(.primary)
+                            .foregroundColor(server.isStale ? .secondary : .primary)
                         }
                         .buttonStyle(.plain)
                     }

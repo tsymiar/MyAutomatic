@@ -22,6 +22,8 @@ extension TransferCore {
         }
         ft_set_save_path(engine, savePath)
         ft_set_backoff_enabled(engine, backoffEnabled)
+        // Push the persisted toggle (the engine defaults to broadcasting).
+        ft_set_discovery_enabled(engine, beaconOn)
         if UInt16(discoveryPort) == nil {
             appendLog("ERROR: invalid discovery port \(discoveryPort), using default")
         }
@@ -44,6 +46,7 @@ extension TransferCore {
         guard let engine = handle else { return }
         // ~TransferEngine emits a log; clear callbacks first so it cannot reach a stale self.
         ft_set_progress_callback(engine, nil, nil)
+        LogRelay.shared.setDeliver(nil)
         ft_set_log_callback(nil, nil)
         ft_destroy(engine)
         handle = nil
@@ -76,6 +79,17 @@ extension TransferCore {
     }
 
     // MARK: - Server mode
+
+    /// Start receiving on launch with the persisted default port.
+    func startServerOnLaunch() {
+        guard !isServerRunning else { return }
+        guard let port = UInt16(defaultPort), port > 0 else {
+            status.server = "Invalid default port: \(defaultPort)"
+            appendLog("ERROR: \(status.server)")
+            return
+        }
+        startFtfServer(port: port)
+    }
 
     func startFtfServer(port: UInt16 = 8800) {
         guard !isServerRunning else { return }
@@ -183,6 +197,10 @@ extension TransferCore {
                 self.isConnecting = false
                 if ret == 0 {
                     self.isConnected = true
+                    // Backfill the fields so pull/cancel paths that read
+                    // targetIP/targetPort always see the active peer.
+                    self.targetIP = host
+                    self.targetPort = String(port)
                     self.resetProgress()
                     self.status.client = "Connected to \(host):\(port)"
                     self.appendLog(self.status.client)
@@ -202,6 +220,7 @@ extension TransferCore {
         isConnected = false
         status.client = "Disconnected from server"
         appendLog(status.client)
+        pendingPartialNames.removeAll()  // hide the progress-bar area too
         resetProgress()
         destroyEngineIfIdle()
     }

@@ -539,8 +539,7 @@ void parse_args(int argc, char** argv)
         }
     }
 
-    argv += optind;
-    argc -= optind;
+    argc -= optind;  // argv untouched: by-value parameter, positional args unused
 
     if (argc > 1) {
         fprintf(stderr, "Too many arguments.\n");

@@ -6,13 +6,14 @@ struct ServerView: View {
     @EnvironmentObject var core: TransferCore
     @State private var portText = UserDefaults.standard.string(forKey: "defaultPort") ?? "8800"
     @State private var showSettings = false
+    @State private var progressBarHidden = false
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 8) {
-                HStack {
+            VStack(spacing: TransferUI.spacingS) {
+                HStack(spacing: TransferUI.spacingS) {
                     Image(systemName: core.isServerRunning ? "arrow.down.circle.fill" : "arrow.down.circle")
-                        .font(.largeTitle)
+                        .font(.system(size: TransferUI.headerIconSize, weight: .semibold))
                         .foregroundColor(core.isServerRunning ? .green : .secondary)
                     Text("Receive Files from Device")
                         .font(.title2.bold())
@@ -24,6 +25,8 @@ struct ServerView: View {
                         Image(systemName: "gearshape")
                             .font(.title3)
                             .foregroundColor(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(Color.secondary.opacity(0.10)))
                     }
                     .buttonStyle(.plain)
                     .help("Settings")
@@ -33,17 +36,17 @@ struct ServerView: View {
                     }
                 }
 
-                HStack {
+                HStack(spacing: TransferUI.spacingS) {
                     Text("Your IP:")
                         .foregroundColor(.secondary)
                     Text(core.serverIP)
                         .font(.system(.body, design: .monospaced))
-                        .foregroundColor(.blue)
+                        .foregroundColor(.accentColor)
                         .textSelection(.enabled)
 
                     Text("Port:")
                         .foregroundColor(.secondary)
-                        .padding(.leading)
+                        .padding(.leading, TransferUI.spacingM)
 
                     if core.isServerRunning {
                         Text(portText)
@@ -54,14 +57,10 @@ struct ServerView: View {
 
                     Spacer()
 
-                    // LAN broadcast badge: this device is advertising its IP:port on the LAN.
-                    if core.isServerRunning && core.broadcastEnabled {
-                        Label("LAN", systemImage: "dot.radiowaves.left.and.right")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.green.opacity(0.18)))
-                            .foregroundColor(.green)
+                    if core.isServerRunning && core.beaconOn {
+                        StatusBadge(title: "LAN",
+                                    symbol: "dot.radiowaves.left.and.right",
+                                    color: .green)
                             .help("Broadcasting this device's IP:port on the LAN every 3s "
                                   + "so peers can find it automatically")
                     }
@@ -72,13 +71,13 @@ struct ServerView: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: TransferUI.spacingS) {
                 Image(systemName: core.isServerRunning
                       ? "antenna.radiowaves.left.and.right"
                       : "antenna.radiowaves.left.and.right.slash")
-                    .font(.title3)
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(core.isServerRunning ? .green : .secondary)
-                if core.isServerRunning && core.broadcastEnabled {
+                if core.isServerRunning && core.beaconOn {
                     Label("Broadcasting on LAN", systemImage: "dot.radiowaves.left.and.right")
                         .font(.caption2)
                         .foregroundColor(.green)
@@ -101,6 +100,7 @@ struct ServerView: View {
                         Label("STOP", systemImage: "stop.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .frame(minWidth: 140)
                     .help("Stop listening and disconnect all clients")
                 } else {
                     Button {
@@ -114,19 +114,33 @@ struct ServerView: View {
                         Label("Start Listening", systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .frame(minWidth: 140)
                     .accessibilityLabel("Start server")
                 }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
+            .padding(.horizontal, TransferUI.spacingL)
+            .padding(.vertical, TransferUI.spacingS)
 
             Divider()
 
             if core.isServerRunning {
-                if core.totalBytes > 0 {
+                if progressBarHidden {
+                    Button {
+                        progressBarHidden = false
+                    } label: {
+                        Label("Show Progress", systemImage: "eye")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, TransferUI.spacingL)
+                    .help("Show the transfer progress bar again")
+                } else if core.totalBytes > 0 {
                     TransferProgressBar(status: core.status.server, progress: core.progress,
                                         transferred: core.transferredBytes, total: core.totalBytes,
                                         fileName: core.transferFileName)
+                        .onTapGesture(count: 2) { progressBarHidden = true }
+                        .help("Double-click to hide the progress bar")
                 }
 
                 List {
@@ -180,13 +194,12 @@ struct ServerView: View {
                                                     .foregroundColor(.secondary)
                                             }
                                         }
-                                        .padding(.leading, 16)
+                                        .padding(.leading, TransferUI.spacingL)
                                     }
                                 }
                             }
                         }
                     } header: {
-                        // Connection count summary: online sessions vs. every known device.
                         let onlineCount = core.devices.filter(\.online).count
                         Text("Devices — \(onlineCount) connected, \(core.devices.count) total")
                     }
@@ -201,14 +214,8 @@ struct ServerView: View {
                 }
                 .listStyle(.inset)
             } else {
-                VStack(spacing: 20) {
-                    Image(systemName: "arrow.down.doc")
-                        .font(.system(size: 48))
-                        .foregroundColor(.secondary)
-                    Text("Start listening to receive files.")
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxHeight: .infinity)
+                BlankPanelView(symbol: "arrow.down.doc",
+                               title: "Start listening to receive files.")
             }
         }
         // Connection events refresh devices immediately; this low-frequency reconcile guards against missed events.
@@ -231,7 +238,7 @@ struct TransferSettingsPanel: View {
     @EnvironmentObject var core: TransferCore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: TransferUI.spacingM) {
             Text("Settings")
                 .font(.headline)
 
@@ -245,7 +252,7 @@ struct TransferSettingsPanel: View {
 
             Divider()
 
-            Toggle("Broadcast on LAN", isOn: $core.broadcastEnabled)
+            Toggle("Broadcast on LAN", isOn: $core.beaconOn)
                 .toggleStyle(.switch)
             Text("While listening, announce this device's IP:port on the LAN every 3s "
                  + "so peers can find it without typing an address.")
@@ -257,7 +264,7 @@ struct TransferSettingsPanel: View {
                 Text("Discovery IP:")
                     .foregroundColor(.secondary)
                 MacTextField(text: $core.discoveryAddress,
-                             placeholder: "255.255.255.255", width: 150)
+                             placeholder: "239.255.88.1", width: 150)
                 Text("UDP:")
                     .foregroundColor(.secondary)
                 MacTextField(text: $core.discoveryPort, placeholder: "8801", width: 60)
@@ -290,7 +297,7 @@ struct TransferSettingsPanel: View {
                 }
             }
         }
-        .padding()
-        .frame(width: 340)
+        .padding(TransferUI.spacingL)
+        .frame(width: 360)
     }
 }

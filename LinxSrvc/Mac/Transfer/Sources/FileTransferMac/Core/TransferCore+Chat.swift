@@ -74,31 +74,50 @@ extension TransferCore {
         panel.message = "Choose an image to send"
         panel.begin { [weak self] result in
             guard result == .OK, let url = panel.url else { return }
-            guard let data = try? Data(contentsOf: url) else {
-                Task { @MainActor in self?.appendLog("ERROR: could not read chosen image") }
-                return
+            // Read + compress off the main thread (up to 16 JPEG re-encodes).
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let core = self else { return }
+                let data = try? Data(contentsOf: url)
+                let compressed = data.flatMap(chatImageBase64)
+                await MainActor.run {
+                    core.finishChatImage(raw: data, compressed: compressed)
+                }
             }
-            Task { @MainActor in self?.sendChatImage(data) }
         }
     }
 
-    /// Compress to the native 256KB base64 limit, then let MSI create the bubble.
+    /// Compress in the background, then queue the send (drop-path entry).
     func sendChatImage(_ data: Data) {
+        guard chatRunning, !chatTargetIP.isEmpty else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let core = self else { return }
+            let compressed = chatImageBase64(data)
+            await MainActor.run {
+                core.finishChatImage(raw: data, compressed: compressed)
+            }
+        }
+    }
+
+    /// Queue the send for the MSI event (compression already done).
+    private func finishChatImage(raw: Data?, compressed: String?) {
         guard chatRunning, !chatTargetIP.isEmpty else { return }
         let base64: String
         let jpeg: Data
-        if let compressed = chatImageBase64(data), let decoded = Data(base64Encoded: compressed) {
+        if let compressed, let decoded = Data(base64Encoded: compressed) {
             base64 = compressed
             jpeg = decoded
-        } else {
+        } else if let raw {
             // Fallback for already-small JPEGs that ImageIO cannot re-encode.
-            let raw = data.base64EncodedString()
-            guard raw.utf8.count <= kChatImageMaxBase64Bytes else {
+            let raw64 = raw.base64EncodedString()
+            guard raw64.utf8.count <= kChatImageMaxBase64Bytes else {
                 appendLog("ERROR: image could not be compressed below 256KB")
                 return
             }
-            base64 = raw
-            jpeg = data
+            base64 = raw64
+            jpeg = raw
+        } else {
+            appendLog("ERROR: could not read chosen image")
+            return
         }
         let ret = ft_chat_send_image(chatTargetIP, chatTargetPort, base64)
         if ret == 0 {
@@ -163,25 +182,12 @@ extension TransferCore {
     private func applyChatSendState(_ event: ChatEvent) {
         switch event {
         case .sending(let ip, let id, let body):
-            if case .restore(let bubbleID) = popExpectedSend() {
-                chatPendingMessages[bubbleID] = (ip, id)
-            } else {
-                let message = ChatMessage(kind: .sent, text: body, peerName: chatName,
-                                          peerIP: ip, peerPort: chatTargetPort,
-                                          timestamp: Date(), status: .sending)
-                appendMessage(message, pendingFor: (ip, id))
-            }
+            bindOrCreateBubble(ip: ip, id: id, text: body, imageData: nil,
+                expected: popExpectedSend(isImage: false, body: body, peerIP: ip))
         case .sendingImage(let ip, let id):
-            if case .restore(let bubbleID) = popExpectedSend() {
-                chatPendingMessages[bubbleID] = (ip, id)
-            } else {
-                let imageData = chatOutgoingImages.isEmpty ? nil : chatOutgoingImages.removeFirst()
-                let message = ChatMessage(kind: .sent, text: "[Photo]", peerName: chatName,
-                                          peerIP: ip, peerPort: chatTargetPort,
-                                          timestamp: Date(), status: .sending,
-                                          imageData: imageData)
-                appendMessage(message, pendingFor: (ip, id))
-            }
+            let imageData = chatOutgoingImages.isEmpty ? nil : chatOutgoingImages.removeFirst()
+            bindOrCreateBubble(ip: ip, id: id, text: "[Photo]", imageData: imageData,
+                expected: popExpectedSend(isImage: true, body: "", peerIP: ip))
         case .delivery(_, let id, let delivered, let detail):
             // Native ids are unique per messenger instance; the ACK's reported
             // peer IP may differ from the dialed IP, so match by id only.
@@ -202,6 +208,28 @@ extension TransferCore {
         chatMessages.append(message)
         if let pending { chatPendingMessages[message.id] = pending }
         trimChatMessages()
+    }
+
+    /// Consume the send expectation: a matching restore re-binds the existing
+    /// bubble, anything else creates a fresh one.
+    private func bindOrCreateBubble(ip: String, id: UInt64, text: String,
+                                    imageData: Data?, expected: ExpectedBubble?) {
+        if case .restore(let bubbleID, _, _, _) = expected,
+           let index = chatMessages.firstIndex(where: { $0.id == bubbleID }) {
+            chatMessages[index].status = .sending
+            chatPendingMessages[bubbleID] = (ip, id)
+            return
+        }
+        let message = ChatMessage(kind: .sent, text: text, peerName: chatName,
+                                  peerIP: ip, peerPort: chatPeerPort(for: ip),
+                                  timestamp: Date(), status: .sending,
+                                  imageData: imageData)
+        appendMessage(message, pendingFor: (ip, id))
+    }
+
+    /// Port of the peer list entry for `ip`; the dialled port as fallback.
+    private func chatPeerPort(for ip: String) -> UInt16 {
+        chatPeers.first { $0.ip == ip }?.port ?? chatTargetPort
     }
 
     private func appendIncomingMessage(text: String, ip: String, name: String, imageData: Data?) {
@@ -227,14 +255,18 @@ extension TransferCore {
             return
         }
         chatMessages[index].status = .sending
-        chatExpectedSends.append(.restore(message.id))
+        chatExpectedSends.append(.restore(id: message.id, peerIP: message.peerIP,
+                                          body: message.text, isImage: message.imageData != nil))
     }
 
     /// Abandon a retry: late ACKs are ignored, the bubble stays failed.
     func cancelRetry(_ message: ChatMessage) {
         guard message.kind == .sent, message.status == .sending,
               let index = chatMessages.firstIndex(where: { $0.id == message.id }) else { return }
-        chatExpectedSends.removeAll { $0 == .restore(message.id) }
+        chatExpectedSends.removeAll {
+            if case .restore(let id, _, _, _) = $0 { return id == message.id }
+            return false
+        }
         chatPendingMessages.removeValue(forKey: message.id)
         chatMessages[index].status = .failed
     }
@@ -246,9 +278,30 @@ extension TransferCore {
         chatExpectedSends.removeAll()
     }
 
-    /// Safety net: a missing expectation falls back to creating a fresh bubble.
-    private func popExpectedSend() -> ExpectedBubble {
-        chatExpectedSends.isEmpty ? .new : chatExpectedSends.removeFirst()
+    /// Consume the first matching expectation; stale restores are dropped so
+    /// they can't bind a later message to the wrong bubble.
+    private func popExpectedSend(isImage: Bool, body: String, peerIP: String) -> ExpectedBubble? {
+        guard !chatExpectedSends.isEmpty else { return nil }
+        for index in chatExpectedSends.indices {
+            let expected = chatExpectedSends[index]
+            if case .new = expected {
+                chatExpectedSends.remove(at: index)
+                return expected
+            }
+            if case .restore(let id, let ip, _, let expectedImage) = expected {
+                let alive = chatMessages.first { $0.id == id }
+                let matches = ip == peerIP && expectedImage == isImage
+                    && alive?.status == .sending
+                    && (isImage || alive?.text == body)
+                if matches {
+                    chatExpectedSends.remove(at: index)
+                    return expected
+                }
+                // Stale: drop it and keep scanning.
+                chatExpectedSends.remove(at: index)
+            }
+        }
+        return nil
     }
 
     private func trimChatMessages() {

@@ -25,7 +25,6 @@ typedef void (*FT_ProgressCallback)(void* userData, uint64_t current, uint64_t t
                                     const char* status, uint8_t event);
 
 /// Event codes carried in the `event` argument of FT_ProgressCallback.
-/// Mirrors the FT_EVT_* enum in TransferEngine.h.
 enum {
     FT_EVT_NONE               = 0,  ///< routine progress update
     FT_EVT_SESSION_OPENED     = 1,  ///< a client session started (short-lived connection accepted)

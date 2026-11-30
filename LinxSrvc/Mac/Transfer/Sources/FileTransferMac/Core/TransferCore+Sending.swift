@@ -62,7 +62,8 @@ extension TransferCore {
         )
         task.status = .transferring
         transferTasks.append(task)
-        inFlightTaskIDs.append(task.id)
+        inFlightSendTaskIDs.append(task.id)
+        pruneHistory()
         return task.id
     }
 
@@ -71,7 +72,7 @@ extension TransferCore {
         endEngineCall()
         // isBusy must be cleared even if History was cleared mid-transfer.
         isBusy = false
-        inFlightTaskIDs.removeAll { $0 == taskID }
+        inFlightSendTaskIDs.removeAll { $0 == taskID }
         let idx = transferTasks.firstIndex { $0.id == taskID }
         switch ret {
         case 0:
@@ -121,12 +122,17 @@ extension TransferCore {
             status.client = "Not connected"
             return
         }
+        let host = targetIP.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty else {
+            status.client = "No target IP for the active connection"
+            appendLog("ERROR: \(status.client)")
+            return
+        }
         guard let port = UInt16(targetPort), port > 0 else {
             status.client = "Invalid port number: \(targetPort)"
             appendLog("ERROR: \(status.client)")
             return
         }
-        let host = targetIP
         disconnectToken &+= 1
 
         isBusy = true

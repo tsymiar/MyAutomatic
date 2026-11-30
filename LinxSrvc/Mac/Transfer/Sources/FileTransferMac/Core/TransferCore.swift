@@ -10,7 +10,7 @@ import FileTransferCore
 //  extension files in the same directory, grouped by topic:
 //    • TransferCore+Engine.swift     engine lifecycle, server / client connection
 //    • TransferCore+Sending.swift    send queue and single-file sending
-//    • TransferCore+Callbacks.swift  C callback wiring and progress handling
+//    • TransferCore+Callbacks.swift  C callbacks, progress and history bookkeeping
 //    • TransferCore+Discovery.swift  LAN discovery beacon listener
 //  Members touched from those files cannot be private (Swift private is
 //  file-scoped), hence the internal storage below.
@@ -46,15 +46,28 @@ final class TransferCore: ObservableObject {
 
     /// Server beacon: advertise this device's IP:port on the LAN while listening.
     /// Persisted; pushed to the engine on change and at server start.
-    @Published var broadcastEnabled: Bool = UserDefaults.standard.object(forKey: "broadcastEnabled") as? Bool ?? true {
+    @Published var beaconOn: Bool = UserDefaults.standard.object(forKey: "beaconOn") as? Bool ?? true {
         didSet {
-            UserDefaults.standard.set(broadcastEnabled, forKey: "broadcastEnabled")
-            if let engine = handle { ft_set_discovery_enabled(engine, broadcastEnabled) }
+            UserDefaults.standard.set(beaconOn, forKey: "beaconOn")
+            if let engine = handle { ft_set_discovery_enabled(engine, beaconOn) }
         }
     }
 
-    /// Client listener: discover peers broadcasting on the LAN. Persisted.
-    @Published var discoverPeers: Bool = UserDefaults.standard.object(forKey: "discoverPeers") as? Bool ?? true {
+    /// Client listener: discover peers broadcasting on the LAN. Persisted, off by default.
+    private static let discoverPeersMigratedKey = "discoverPeersDefaultOffMigrated"
+
+    private static func initialDiscoverPeers() -> Bool {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: discoverPeersMigratedKey) else {
+            return defaults.object(forKey: "discoverPeers") as? Bool ?? false
+        }
+        // One-time migration from the old implicit true default.
+        defaults.set(false, forKey: "discoverPeers")
+        defaults.set(true, forKey: discoverPeersMigratedKey)
+        return false
+    }
+
+    @Published var discoverPeers: Bool = TransferCore.initialDiscoverPeers() {
         didSet {
             UserDefaults.standard.set(discoverPeers, forKey: "discoverPeers")
             if discoverPeers { startPeerDiscovery() } else { stopPeerDiscovery() }
@@ -63,7 +76,7 @@ final class TransferCore: ObservableObject {
 
     /// Beacon/listener address; empty = broadcast, 224.x-239.x = multicast.
     @Published var discoveryAddress: String =
-        UserDefaults.standard.string(forKey: "discoveryAddress") ?? "255.255.255.255" {
+        UserDefaults.standard.string(forKey: "discoveryAddress") ?? "239.255.88.1" {
         didSet {
             UserDefaults.standard.set(discoveryAddress, forKey: "discoveryAddress")
             applyDiscoveryEndpoint()
@@ -98,7 +111,7 @@ final class TransferCore: ObservableObject {
     @Published var chatPeers: [ChatPeer] = []
     @Published var chatMessages: [ChatMessage] = []
     @Published var chatTargetIP = ""
-    @Published var chatTargetPort: UInt16 = 39001
+    @Published var chatTargetPort: UInt16 = 39000
     @Published var chatDraft = ""
 
     /// Maps a stable bubble id to the native message id used by delivery
@@ -113,15 +126,15 @@ final class TransferCore: ObservableObject {
         ?? ProcessInfo.processInfo.hostName {
         didSet { UserDefaults.standard.set(chatName, forKey: "chatName") }
     }
-    @Published var chatPort: String = UserDefaults.standard.string(forKey: "chatPort") ?? "39001" {
+    @Published var chatPort: String = UserDefaults.standard.string(forKey: "chatPort") ?? "39000" {
         didSet { UserDefaults.standard.set(chatPort, forKey: "chatPort") }
     }
     @Published var chatDiscoveryPort: String =
-        UserDefaults.standard.string(forKey: "chatDiscoveryPort") ?? "39000" {
+        UserDefaults.standard.string(forKey: "chatDiscoveryPort") ?? "39001" {
         didSet { UserDefaults.standard.set(chatDiscoveryPort, forKey: "chatDiscoveryPort") }
     }
     @Published var chatDiscoveryAddress: String =
-        UserDefaults.standard.string(forKey: "chatDiscoveryAddress") ?? "255.255.255.255" {
+        UserDefaults.standard.string(forKey: "chatDiscoveryAddress") ?? "239.255.88.2" {
         didSet { UserDefaults.standard.set(chatDiscoveryAddress, forKey: "chatDiscoveryAddress") }
     }
     /// New peer message on another tab: jump to Chat (true) or notify (false).
@@ -192,6 +205,8 @@ final class TransferCore: ObservableObject {
 
     /// Console-style log messages (capped at 200 entries).
     @Published var logMessages: [LogEntry] = []
+    /// Message keys currently in the console; avoids showing the same text twice.
+    var logKeys: Set<String> = []
 
     /// Queue of files waiting to be sent. Multiple files must go one after
     /// another: sending two files at once over a single connection interleaves
@@ -202,8 +217,14 @@ final class TransferCore: ObservableObject {
 
     // MARK: - Lifetime
 
-    /// Tasks currently transferring; completion events bind only to these, never replay history.
-    var inFlightTaskIDs: [UUID] = []
+    /// In-flight tasks split by role: sends/pulls vs server-side receives.
+    /// Progress events pick the bucket by the "[ip:port] " status prefix.
+    var inFlightSendTaskIDs: [UUID] = []
+    var inFlightReceiveTaskIDs: [UUID] = []
+
+    var hasInFlightTasks: Bool {
+        !inFlightSendTaskIDs.isEmpty || !inFlightReceiveTaskIDs.isEmpty
+    }
 
     /// Detached C calls holding the raw engine pointer; teardown waits for them.
     var inflightCalls = 0
@@ -236,10 +257,25 @@ final class TransferCore: ObservableObject {
         appendLine(msg)
     }
 
+    func clearLogs() {
+        logMessages.removeAll()
+        logKeys.removeAll()
+    }
+
+    private static func logKey(_ line: String) -> String {
+        guard line.hasPrefix("["), let end = line.firstIndex(of: "]") else { return line }
+        return String(line[line.index(after: end)...]).trimmingCharacters(in: .whitespaces)
+    }
+
     private func appendLine(_ line: String) {
-        guard logMessages.last?.text != line else { return }
+        let key = Self.logKey(line)
+        guard !logKeys.contains(key) else { return }
+        logKeys.insert(key)
         logMessages.append(LogEntry(text: line))
         if logMessages.count > 200 {
+            for removed in logMessages.prefix(50) {
+                logKeys.remove(Self.logKey(removed.text))
+            }
             logMessages.removeFirst(50)
         }
     }
@@ -268,40 +304,6 @@ final class TransferCore: ObservableObject {
         progress = 0
         transferFileName = ""
         status.server = ""
-    }
-
-    // MARK: - History
-
-    /// Whether the task's peer is still connected. Sending rides the client
-    /// connection; receiving matches a server-side device entry.
-    private func peerOnline(_ task: TransferTask) -> Bool {
-        switch task.direction {
-        case .sending:
-            return isConnected
-        case .receiving:
-            guard isServerRunning else { return false }  // no server, no live transfer
-            let parts = task.peerIP.split(separator: ":")  // "ip:port" from the event prefix
-            guard parts.count == 2, let port = UInt16(parts[1]) else { return true }
-            guard let device = devices.first(where: {
-                $0.ip == String(parts[0]) && $0.port == port
-            }) else { return true }  // unknown peer: assume alive, keep the row locked
-            return device.online
-        }
-    }
-
-    /// Delete is offered for unfinished rows; an in-flight row stays locked
-    /// while its peer is online so a live transfer cannot lose its history row.
-    func canDeleteHistoryTask(_ task: TransferTask) -> Bool {
-        guard task.status != .completed else { return false }
-        guard task.status == .transferring || task.status == .pending else { return true }
-        return !peerOnline(task)
-    }
-
-    /// Drop one history row. The id leaves inFlightTaskIDs first so a late
-    /// progress/terminal callback cannot bind to a row the user deleted.
-    func removeHistoryTask(_ id: UUID) {
-        inFlightTaskIDs.removeAll { $0 == id }
-        transferTasks.removeAll { $0.id == id }
     }
 
     // MARK: - Utilities

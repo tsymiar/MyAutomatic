@@ -186,7 +186,8 @@ KcpPeer* KcpSocket::findOrCreatePeerLocked(const struct sockaddr_in& from, IUINT
     peer->addr = from;
     peer->lastActiveMs = kcpClockMs();
     setupKcp(peer, conv);
-    // Table full: evict the least recently active session
+    // Table full: only mark for eviction; release happens on the run loop
+    // (its sole pointer reader) to avoid use-after-free.
     while (m_peers.size() >= KCP_MAX_PEERS) {
         auto oldest = m_peers.begin();
         for (auto it = m_peers.begin(); it != m_peers.end(); ++it) {
@@ -194,11 +195,8 @@ KcpPeer* KcpSocket::findOrCreatePeerLocked(const struct sockaddr_in& from, IUINT
                 oldest = it;
             }
         }
-        LOGI("KCP server: evicting oldest peer %s to cap table\n",
-             peerAddrText(oldest->second->addr).c_str());
-        ikcp_release(oldest->second->kcp);
-        delete oldest->second;
-        m_peers.erase(oldest);
+        m_evictKeys.push_back(oldest->first);
+        break;
     }
     m_peers[key] = peer;
     LOGI("KCP server: new peer %s conv=%08x (total=%zu)\n",
@@ -263,10 +261,27 @@ void KcpSocket::runLoop()
     const int bufferCap = (int)sizeof(buffer);
     int rcvd = 0;
     while (m_running) {
-        kcpSleepMs(1);
+        kcpSleepMs(10);
         unsigned long nowMs = kcpClockMs();
 
-        // 0) Drive every session: ikcp_update flushes queued segments onto the wire
+        // 0) Deferred evictions: run here, the sole pointer reader
+        {
+            std::lock_guard<std::mutex> lock(m_lock);
+            for (const std::string& key : m_evictKeys) {
+                auto it = m_peers.find(key);
+                if (it == m_peers.end()) {
+                    continue;  // already pruned by timeout
+                }
+                LOGI("KCP server: evicting peer %s to cap table\n",
+                     peerAddrText(it->second->addr).c_str());
+                ikcp_release(it->second->kcp);
+                delete it->second;
+                m_peers.erase(it);
+            }
+            m_evictKeys.clear();
+        }
+
+        // 1) Drive every session: ikcp_update flushes queued segments onto the wire
         {
             std::lock_guard<std::mutex> lock(m_lock);
             for (auto& kv : m_peers) {
@@ -274,7 +289,7 @@ void KcpSocket::runLoop()
             }
         }
 
-        // 1) Feed every raw UDP packet into its session via ikcp_input
+        // 2) Feed every raw UDP packet into its session via ikcp_input
         while (m_running) {
             struct sockaddr_in fromAddr = {};
             socklen_t addrLen = sizeof(fromAddr);
@@ -306,7 +321,7 @@ void KcpSocket::runLoop()
             }
         }
 
-        // 2) Pull whole application messages decoded by ikcp_recv
+        // 3) Pull whole application messages decoded by ikcp_recv
         std::vector<KcpPeer*> snapshot;
         {
             std::lock_guard<std::mutex> lock(m_lock);
@@ -338,7 +353,7 @@ void KcpSocket::runLoop()
             }
         }
 
-        // 3) Drop idle peers so the session table does not grow forever
+        // 4) Drop idle peers so the session table does not grow forever
         // Take a fresh timestamp: step 1 refreshed lastActiveMs this turn
         unsigned long now = kcpClockMs();
         std::lock_guard<std::mutex> lock(m_lock);

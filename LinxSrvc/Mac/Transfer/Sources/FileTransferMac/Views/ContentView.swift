@@ -73,12 +73,88 @@ struct MacTextField: NSViewRepresentable {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+//  Shared: visual language
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Shared spacing and radii keep the four tabs on the same visual rhythm.
+enum TransferUI {
+    static let spacingXS: CGFloat = 4
+    static let spacingS: CGFloat = 8
+    static let spacingM: CGFloat = 12
+    static let spacingL: CGFloat = 16
+    static let cornerRadius: CGFloat = 12
+    static let headerIconSize: CGFloat = 28
+}
+
+/// Compact status pill shared by connection and discovery indicators.
+struct StatusBadge: View {
+    let title: String
+    let symbol: String
+    let color: Color
+
+    var body: some View {
+        Label {
+            Text(title).font(.caption2.bold())
+        } icon: {
+            Image(systemName: symbol)
+        }
+        .padding(.horizontal, TransferUI.spacingS)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(color.opacity(0.16)))
+        .foregroundColor(color)
+    }
+}
+
+/// Consistent empty-state placeholder for server, client and history panels.
+struct BlankPanelView: View {
+    let symbol: String
+    let title: String
+    var message: String? = nil
+
+    var body: some View {
+        VStack(spacing: TransferUI.spacingM) {
+            Image(systemName: symbol)
+                .font(.system(size: 36, weight: .regular))
+                .foregroundColor(.secondary)
+            Text(title)
+                .font(.headline)
+                .foregroundColor(.secondary)
+            if let message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(TransferUI.spacingL)
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 //  Shared: progress bar used by ServerView & ClientView
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Short status for UI display: strips the "[ip:port] " prefix and the
-/// "|on-disk path" suffix from raw C++ status strings — the log console and
-/// file list already show those details.
+/// Status punctuation: running `…`, success `!`, cancelled/deleted `.`.
+/// Checked in order, first prefix match wins; the mark replaces the raw punctuation.
+private let statusPunctuation: [(prefix: String, mark: String)] = [
+    ("Transfer accepted", "…"),
+    ("Receiving", "…"),
+    ("Pulling", "…"),
+    ("Sending", "…"),
+    ("Transfer complete", "!"),
+    ("Send complete", "!"),
+    ("Pull complete", "!"),
+    ("Transfer cancelled", "."),
+    ("Send cancelled", "."),
+    ("Pull cancelled", "."),
+    ("Partial deleted", ".")
+]
+
+/// Short status for UI display: strips the "[ip:port] " prefix, the
+/// "|on-disk path" suffix and the ": <file name>" tail from raw C++ status
+/// strings — the status bar shows only the verb with a status punctuation
+/// mark; the progress bar, file list and log console already show the file
+/// name and raw details.
 func shortTransferStatus(_ status: String) -> String {
     var s = status
     if let pipe = s.firstIndex(of: "|") {
@@ -86,6 +162,14 @@ func shortTransferStatus(_ status: String) -> String {
     }
     if s.hasPrefix("["), let bracket = s.firstIndex(of: "]") {
         s = s[s.index(after: bracket)...].trimmingCharacters(in: .whitespaces)
+    }
+    for verb in ["Partial deleted", "Receiving", "Pulling"] where s.hasPrefix(verb + ": ") {
+        s = verb
+        break
+    }
+    for (prefix, mark) in statusPunctuation where s.hasPrefix(prefix) {
+        while let last = s.last, last == "." || last == "!" { s.removeLast() }
+        return s + mark
     }
     return s
 }
@@ -96,13 +180,13 @@ struct TransferProgressBar: View {
     let transferred: UInt64
     let total: UInt64
     var compact: Bool = false
-    // Left label prefers the file name: the status bar already shows the verb, keeping the two distinct.
+    // The status bar owns the transfer status; this label only names the file.
     var fileName: String = ""
 
     var body: some View {
         ProgressView(value: progress) {
             HStack {
-                Text(fileName.isEmpty ? shortTransferStatus(status) : fileName)
+                Text(fileName)
                     .font(.caption)
                 Spacer()
                 Text("\(formatBytes(transferred)) / \(formatBytes(total))")
@@ -111,7 +195,7 @@ struct TransferProgressBar: View {
             }
         }
         .progressViewStyle(.linear)
-        .padding(compact ? 6 : 16)
+        .padding(compact ? TransferUI.spacingS : TransferUI.spacingL)
     }
 }
 
@@ -134,11 +218,11 @@ struct ContentView: View {
                 Label("History", systemImage: "clock").tag(3)
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.top, 8)
+            .padding(.horizontal, TransferUI.spacingL)
+            .padding(.top, TransferUI.spacingS)
 
             Divider()
-                .padding(.top, 8)
+                .padding(.top, TransferUI.spacingS)
 
             // Client text field state lives in TransferCore so values persist across tab switches.
             Group {
@@ -174,7 +258,7 @@ struct ContentView: View {
             if core.showLogConsole {
                 Divider()
                 LogConsole(messages: core.logMessages) {
-                    core.logMessages.removeAll()
+                    core.clearLogs()
                 }
                     .frame(height: 140)
             }
@@ -187,7 +271,7 @@ struct ContentView: View {
         .task {
             core.startPeerDiscovery()
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 core.pruneDiscoveredServers()
             }
             core.stopPeerDiscovery()

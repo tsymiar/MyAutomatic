@@ -7,7 +7,6 @@ import UniformTypeIdentifiers
 
 struct ChatView: View {
     @EnvironmentObject var core: TransferCore
-    // bubble()/controlPanel live in their own extension files
     @State var previewImage: NSImage?
     @State var controlsExpanded = false
 
@@ -32,27 +31,27 @@ struct ChatView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: TransferUI.spacingS) {
             Image(systemName: core.chatRunning ? "bubble.left.and.bubble.right.fill"
                                                : "bubble.left.and.bubble.right")
-                .font(.title3)
+                .font(.system(size: 22, weight: .semibold))
                 .foregroundColor(core.chatRunning ? .green : .secondary)
             Text("LAN Chat")
                 .font(.title2.bold())
-            Text(core.chatRunning ? "Listening" : "Stopped")
-                .font(.caption)
-                .foregroundColor(core.chatRunning ? .green : .secondary)
+            StatusBadge(title: core.chatRunning ? "Listening" : "Stopped",
+                        symbol: core.chatRunning ? "dot.radiowaves.left.and.right" : "slash.circle",
+                        color: core.chatRunning ? .green : .secondary)
             Spacer()
             Text(verbatim: "udp/\(core.chatPort)")
-                .font(.caption)
+                .font(.caption.monospacedDigit())
                 .foregroundColor(.secondary)
         }
-        .padding(.horizontal)
-        .padding(.vertical, 10)
+        .padding(.horizontal, TransferUI.spacingL)
+        .padding(.vertical, TransferUI.spacingM)
     }
 
     private var peerList: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: TransferUI.spacingS) {
             Text(verbatim: "Peers (\(core.chatPeers.count))")
                 .font(.caption.bold())
                 .foregroundColor(.secondary)
@@ -85,16 +84,16 @@ struct ChatView: View {
             }
             Spacer()
         }
-        .frame(width: 190)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .frame(width: 200)
+        .padding(.horizontal, TransferUI.spacingM)
+        .padding(.vertical, TransferUI.spacingS)
     }
 
     private var conversation: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: TransferUI.spacingM) {
                         ForEach(core.chatMessages) { message in
                             bubble(message)
                                 .id(message.id)
@@ -111,7 +110,7 @@ struct ChatView: View {
 
             Divider()
 
-            HStack(spacing: 8) {
+            HStack(spacing: TransferUI.spacingS) {
                 Button {
                     core.chooseChatImage()
                 } label: {
@@ -143,7 +142,7 @@ struct ChatView: View {
                 .disabled(!canSend)
                 .help("send message")
             }
-            .padding()
+            .padding(TransferUI.spacingM)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDrop(of: [UTType.image], isTargeted: nil) { providers in

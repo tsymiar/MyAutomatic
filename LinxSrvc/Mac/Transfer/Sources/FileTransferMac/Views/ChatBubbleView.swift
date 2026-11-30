@@ -12,7 +12,7 @@ extension ChatView {
             if !sent {
                 peerAvatar(message.peerName)
             }
-            VStack(alignment: sent ? .trailing : .leading, spacing: 3) {
+            VStack(alignment: sent ? .trailing : .leading, spacing: TransferUI.spacingXS) {
                 if !sent {
                     HStack(spacing: 5) {
                         Text(message.peerName)
@@ -28,8 +28,8 @@ extension ChatView {
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: 260, maxHeight: 200)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .clipShape(RoundedRectangle(cornerRadius: TransferUI.cornerRadius, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: TransferUI.cornerRadius, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.08)))
                         .onTapGesture { previewImage = image }
                 } else {
@@ -114,7 +114,7 @@ struct BubbleShape: Shape {
     let tailRight: Bool
 
     func path(in rect: CGRect) -> Path {
-        let radius: CGFloat = 12, tail: CGFloat = 4
+        let radius: CGFloat = TransferUI.cornerRadius, tail: CGFloat = 4
         let bl = tailRight ? radius : tail
         let br = tailRight ? tail : radius
         var outline = Path()

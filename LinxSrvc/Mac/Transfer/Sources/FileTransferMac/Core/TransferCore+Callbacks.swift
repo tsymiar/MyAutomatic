@@ -9,6 +9,42 @@ private let evtReceiveStart  = UInt32(FT_EVT_RECEIVE_START)
 private let evtComplete      = UInt32(FT_EVT_TRANSFER_COMPLETE)
 private let evtCancelled     = UInt32(FT_EVT_TRANSFER_CANCELLED)
 
+/// Batches C++ log lines into one main-thread delivery.
+final class LogRelay {
+    static let shared = LogRelay()
+
+    private let lock = NSLock()
+    private var pending: [String] = []
+    private var scheduled = false
+    private var deliver: (([String]) -> Void)?
+
+    func setDeliver(_ block: (([String]) -> Void)?) {
+        lock.lock()
+        deliver = block
+        lock.unlock()
+    }
+
+    func enqueue(_ line: String) {
+        lock.lock()
+        pending.append(line)
+        if pending.count > 200 { pending.removeFirst(pending.count - 200) }
+        guard !scheduled else { lock.unlock(); return }
+        scheduled = true
+        lock.unlock()
+        DispatchQueue.main.async { [weak self] in self?.flush() }
+    }
+
+    private func flush() {
+        lock.lock()
+        let lines = pending
+        pending.removeAll(keepingCapacity: true)
+        scheduled = false
+        let block = deliver
+        lock.unlock()
+        block?(lines)
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 //  TransferCore — C callback wiring and progress handling
 //  Both trampolines pass self to C as userData via Unmanaged, so no global
@@ -32,15 +68,17 @@ extension TransferCore {
         callbackRef = progTrampoline
         ft_set_progress_callback(engine, progTrampoline, Unmanaged.passUnretained(self).toOpaque())
 
-        let logTrampoline: FT_LogCallback = { rawSelf, msgPtr in
-            let msg = msgPtr.map { String(cString: $0) } ?? ""
-            let core = Unmanaged<TransferCore>.fromOpaque(rawSelf!).takeUnretainedValue()
-            DispatchQueue.main.async {
-                core.appendTimestampedLog(msg)
+        LogRelay.shared.setDeliver { [weak self] lines in
+            Task { @MainActor in
+                guard let self else { return }
+                for line in lines { self.appendTimestampedLog(line) }
             }
         }
+        let logTrampoline: FT_LogCallback = { _, msgPtr in
+            LogRelay.shared.enqueue(msgPtr.map { String(cString: $0) } ?? "")
+        }
         logCallbackRef = logTrampoline
-        ft_set_log_callback(logTrampoline, Unmanaged.passUnretained(self).toOpaque())
+        ft_set_log_callback(logTrampoline, nil)
     }
 
     /// Called on the main thread by the trampoline above.
@@ -56,18 +94,32 @@ extension TransferCore {
         }
 
         updateProgressState(current: current, total: total, text: status)
-        updateActiveTask(evt: evt, current: current)
-        if evt == evtReceiveStart { beginReceiveTask(total: total, status: status) }
-        if evt == evtComplete || evt == evtCancelled { finishTerminalTask(evt: evt, status: status) }
+        // Route binding by the "[ip:port] " prefix so send/receive don't cross-bind.
+        let serverSide = status.hasPrefix("[")
+        updateActiveTask(evt: evt, current: current, serverSide: serverSide)
+        if evt == evtReceiveStart { beginReceiveTask(total: total, status: status, serverSide: serverSide) }
+        if evt == evtComplete || evt == evtCancelled {
+            finishTerminalTask(evt: evt, status: status, serverSide: serverSide)
+        }
     }
 
-    /// Index of the task created by the transfer currently in flight, if any.
-    private func activeTaskIndex() -> Int? {
-        inFlightTaskIDs.last.flatMap { id in transferTasks.firstIndex { $0.id == id } }
+    /// Index of the newest in-flight task in the given role bucket, if any.
+    private func activeTaskIndex(serverSide: Bool) -> Int? {
+        let ids = serverSide ? inFlightReceiveTaskIDs : inFlightSendTaskIDs
+        return ids.last.flatMap { id in transferTasks.firstIndex { $0.id == id } }
     }
 
     /// Write @Published only on change so each callback doesn't recompute the whole view tree.
     private func updateProgressState(current: UInt64, total: UInt64, text: String) {
+        // Status-only events (0/0): update text, leave the bar alone.
+        guard !(current == 0 && total == 0) else {
+            if text.hasPrefix("[") {
+                if status.server != text { status.server = text }
+            } else {
+                if status.client != text { status.client = text }
+            }
+            return
+        }
         if transferredBytes != current { transferredBytes = current }
         if totalBytes != total { totalBytes = total }
         // Server-side progress carries an [ip:port] prefix; client-side does not. Route on that.
@@ -81,8 +133,8 @@ extension TransferCore {
     }
 
     /// Bind progress/terminal events only to the task this transfer created.
-    private func updateActiveTask(evt: UInt32, current: UInt64) {
-        guard let idx = activeTaskIndex() else { return }
+    private func updateActiveTask(evt: UInt32, current: UInt64, serverSide: Bool) {
+        guard let idx = activeTaskIndex(serverSide: serverSide) else { return }
         if transferTasks[idx].bytesTransferred != current {
             transferTasks[idx].bytesTransferred = current
         }
@@ -101,7 +153,7 @@ extension TransferCore {
     }
 
     /// Receive task: both a server push and a client pull emit this event; total is the real file size.
-    private func beginReceiveTask(total: UInt64, status: String) {
+    private func beginReceiveTask(total: UInt64, status: String, serverSide: Bool) {
         let name = receiveFileName(status)
         transferFileName = name
         var task = TransferTask(
@@ -110,22 +162,33 @@ extension TransferCore {
         )
         task.status = .transferring
         transferTasks.append(task)
-        inFlightTaskIDs.append(task.id)
+        if serverSide {
+            inFlightReceiveTaskIDs.append(task.id)
+        } else {
+            inFlightSendTaskIDs.append(task.id)
+        }
+        pruneHistory()
     }
 
     /// Complete/cancelled event: C++ appends the real on-disk path after "|"; duplicate names may carry a -N suffix.
-    private func finishTerminalTask(evt: UInt32, status: String) {
+    private func finishTerminalTask(evt: UInt32, status: String, serverSide: Bool) {
         let parts = status.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
         let pathHint = parts.count == 2 && !parts[1].isEmpty ? String(parts[1]) : nil
         if let pathHint {
             transferFileName = URL(fileURLWithPath: pathHint).lastPathComponent
         }
 
-        if evt == evtComplete, let idx = activeTaskIndex(),
+        if evt == evtComplete, let idx = activeTaskIndex(serverSide: serverSide),
            transferTasks[idx].direction == .receiving, let pathHint {
             recordReceivedFile(transferTasks[idx], savedAt: pathHint)
         }
-        if let activeID = inFlightTaskIDs.last { inFlightTaskIDs.removeAll { $0 == activeID } }
+        if let activeID = (serverSide ? inFlightReceiveTaskIDs : inFlightSendTaskIDs).last {
+            if serverSide {
+                inFlightReceiveTaskIDs.removeAll { $0 == activeID }
+            } else {
+                inFlightSendTaskIDs.removeAll { $0 == activeID }
+            }
+        }
     }
 
     /// Only the current receive task produces a record; historical tasks are untouched.
@@ -153,5 +216,70 @@ extension TransferCore {
             return String(s.dropFirst(prefix.count))
         }
         return s
+    }
+
+    // MARK: - History
+
+    /// Whether the task's peer is still connected. Sending rides the client
+    /// connection; receiving matches a server-side device entry.
+    private func peerOnline(_ task: TransferTask) -> Bool {
+        switch task.direction {
+        case .sending:
+            return isConnected
+        case .receiving:
+            guard isServerRunning else { return false }  // no server, no live transfer
+            let parts = task.peerIP.split(separator: ":")  // "ip:port" from the event prefix
+            guard parts.count == 2, let port = UInt16(parts[1]) else { return true }
+            guard let device = devices.first(where: {
+                $0.ip == String(parts[0]) && $0.port == port
+            }) else { return true }  // unknown peer: assume alive, keep the row locked
+            return device.online
+        }
+    }
+
+    /// Delete is offered for unfinished rows; an in-flight row stays locked
+    /// while its peer is online so a live transfer cannot lose its history row.
+    func canDeleteHistoryTask(_ task: TransferTask) -> Bool {
+        guard task.status != .completed else { return false }
+        guard task.status == .transferring || task.status == .pending else { return true }
+        return !peerOnline(task)
+    }
+
+    /// Drop one history row; the id leaves both buckets first so a late callback can't bind it.
+    func removeHistoryTask(_ id: UUID) {
+        inFlightSendTaskIDs.removeAll { $0 == id }
+        inFlightReceiveTaskIDs.removeAll { $0 == id }
+        transferTasks.removeAll { $0.id == id }
+    }
+
+    /// History cap, applied on each task append.
+    private static var maxHistoryTasks: Int { 50 }
+
+    /// GC orphan in-flight ids, then cap by dropping the oldest settled rows.
+    func pruneHistory() {
+        let live = { (id: UUID) in
+            self.transferTasks.contains { $0.id == id && $0.status == .transferring }
+        }
+        inFlightSendTaskIDs.removeAll { !live($0) }
+        inFlightReceiveTaskIDs.removeAll { !live($0) }
+        let settled = { (task: TransferTask) in
+            task.status != .transferring
+                && !self.inFlightSendTaskIDs.contains(task.id)
+                && !self.inFlightReceiveTaskIDs.contains(task.id)
+        }
+        while transferTasks.count > Self.maxHistoryTasks,
+              let idx = transferTasks.firstIndex(where: settled) {
+            transferTasks.remove(at: idx)
+        }
+    }
+
+    /// Clear settled rows and the received list; in-flight rows stay for their callback.
+    func clearFinishedHistory() {
+        pruneHistory()  // GC so orphan rows can go too
+        transferTasks.removeAll { task in
+            !inFlightSendTaskIDs.contains(task.id)
+                && !inFlightReceiveTaskIDs.contains(task.id)
+        }
+        receivedFiles.removeAll()
     }
 }

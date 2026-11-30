@@ -15,6 +15,7 @@ struct FileTransferApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(core)
+                .task { core.startServerOnLaunch() }
                 .frame(minWidth: 900, minHeight: 570)
                 .background(TabTitle())
         }

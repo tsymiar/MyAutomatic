@@ -28,9 +28,10 @@ struct ChatMessage: Identifiable, Equatable {
 }
 
 /// Next MST/MSI event: create a bubble or re-bind a restored one (FIFO, event order = call order).
+/// Restores carry a signature so stale retries can't bind the wrong bubble.
 enum ExpectedBubble: Equatable {
     case new
-    case restore(UUID)
+    case restore(id: UUID, peerIP: String, body: String, isImage: Bool)
 }
 
 /// Parsed form of the native event payloads pushed by LanMessenger.

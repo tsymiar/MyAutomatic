@@ -26,7 +26,7 @@ extension TransferCore {
             engine = created
             handle = created
         }
-        ft_set_discovery_enabled(engine, broadcastEnabled)
+        ft_set_discovery_enabled(engine, beaconOn)
 
         if discoveryCallbackRef == nil {
             discoveryCallbackRef = discoveryTrampoline
@@ -40,6 +40,7 @@ extension TransferCore {
             peerDiscoveryActive = false
             appendLog("ERROR: LAN discovery listener failed to bind udp/\(discoveryPort) "
                       + "(port in use, or not joined to \(discoveryAddress)?)")
+            destroyEngineIfIdle()  // don't leak the engine on a failed bind
         }
     }
 
@@ -58,7 +59,7 @@ extension TransferCore {
             stopPeerDiscovery()
             startPeerDiscovery()
         }
-        if isServerRunning && broadcastEnabled {
+        if isServerRunning && beaconOn {
             ft_set_discovery_enabled(engine, false)
             ft_set_discovery_enabled(engine, true)
         }
@@ -87,21 +88,33 @@ extension TransferCore {
         let id = "\(ip):\(port)"
         if let idx = discoveredServers.firstIndex(where: { $0.id == id }) {
             discoveredServers[idx].lastSeen = Date()
+            discoveredServers[idx].isStale = false
         } else {
             discoveredServers.append(DiscoveredServer(ip: ip, port: port, lastSeen: Date()))
         }
     }
 
-    /// Drop peers not seen in the last 15s (the beacon repeats every 3s).
+    private static let staleAfter: TimeInterval = 5
+    private static let expireAfter: TimeInterval = 20
+
+    /// Gray out peers after one missed 3s beacon; drop them after 20s.
     func pruneDiscoveredServers() {
         guard !discoveredServers.isEmpty else { return }
-        let cutoff = Date().addingTimeInterval(-15)
+        let now = Date()
+        let staleBefore = now.addingTimeInterval(-Self.staleAfter)
+        let expireBefore = now.addingTimeInterval(-Self.expireAfter)
         let local = TransferCore.resolveLocalIP()
         let ownPort = isServerRunning ? activeServerPort : 0
-        let next = discoveredServers.filter {
-            guard $0.lastSeen >= cutoff else { return false }
+        var next: [DiscoveredServer] = []
+        next.reserveCapacity(discoveredServers.count)
+        for server in discoveredServers {
+            guard server.lastSeen >= expireBefore else { continue }
             // Drop our own server's loopback beacon, but keep other local peers.
-            return !(ownPort != 0 && $0.port == ownPort && $0.ip == local)
+            guard !(ownPort != 0 && server.port == ownPort && server.ip == local) else { continue }
+            var updated = server
+            let stale = server.lastSeen < staleBefore
+            if updated.isStale != stale { updated.isStale = stale }
+            next.append(updated)
         }
         if next != discoveredServers { discoveredServers = next }
     }

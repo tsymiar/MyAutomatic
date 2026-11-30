@@ -12,9 +12,9 @@
 #include "KcpSocket.h"
 
 /** Fixed discovery port so peers on the same LAN can find each other */
-#define LAN_DISCOVERY_PORT 39000
+#define LAN_DISCOVERY_PORT 39001
 /** Default chat port; the caller may override it */
-#define LAN_CHAT_PORT 39001
+#define LAN_CHAT_PORT 39000
 /** Peer timeout: long enough to survive WiFi sleep, where broadcasts get filtered */
 #define LAN_PEER_TIMEOUT_MS 45000
 /** Send attempts; KCP handles packet loss, so failure here usually means the peer is gone */
@@ -180,7 +180,7 @@ private:
     std::atomic<int> m_discoveryPort{ LAN_DISCOVERY_PORT };
     /** Guarded by m_configMutex against the announce thread */
     mutable std::mutex m_configMutex;
-    std::string m_discoveryAddress{ "255.255.255.255" };
+    std::string m_discoveryAddress{ "239.255.88.2" };
 
     /** Discovery UDP socket (0.0.0.0:m_discoveryPort) */
     int m_discoveryFd = -1;

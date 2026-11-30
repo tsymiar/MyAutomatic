@@ -5,18 +5,18 @@ import SwiftUI
 extension ChatView {
     /// Collapsible right-hand column: full settings when expanded, icon-only when folded.
     var controlPanel: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: TransferUI.spacingM) {
             if controlsExpanded {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: TransferUI.spacingM) {
                         Text("Chat Controls").font(.headline)
                         Divider()
                         settingRow("Name", $core.chatName, placeholder: "Device name")
-                        settingRow("Chat port", $core.chatPort, placeholder: "39001", width: 70)
+                        settingRow("Chat port", $core.chatPort, placeholder: "39000", width: 70)
                         settingRow("Discovery port", $core.chatDiscoveryPort,
-                                   placeholder: "39000", width: 70)
+                                   placeholder: "39001", width: 70)
                         settingRow("Discovery addr", $core.chatDiscoveryAddress,
-                                   placeholder: "255.255.255.255")
+                                   placeholder: "239.255.88.2")
                         Toggle("Switch to Chat on new message", isOn: $core.chatAutoSwitch)
                             .font(.callout)
                             .fixedSize(horizontal: false, vertical: true)
@@ -35,10 +35,10 @@ extension ChatView {
                             .foregroundColor(.secondary)
                     }
                 }
-                .frame(width: 200)
+                .frame(width: 220)
                 .frame(maxHeight: .infinity)
             } else {
-                VStack(spacing: 16) {
+                VStack(spacing: TransferUI.spacingL) {
                     startStopIcon
                     refreshIcon
                     clearIcon
@@ -48,14 +48,14 @@ extension ChatView {
             Spacer(minLength: 0)
 
             if controlsExpanded {
-                VStack(spacing: 8) {
+                VStack(spacing: TransferUI.spacingS) {
                     startStopButton
-                    HStack(spacing: 8) {
+                    HStack(spacing: TransferUI.spacingS) {
                         refreshButton
                         clearButton
                     }
                 }
-                .frame(width: 200)
+                .frame(width: 220)
             }
 
             Button {
@@ -66,7 +66,7 @@ extension ChatView {
             .buttonStyle(.borderless)
             .help(controlsExpanded ? "Collapse controls" : "Expand controls")
         }
-        .padding()
+        .padding(TransferUI.spacingM)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
     }
@@ -89,6 +89,8 @@ extension ChatView {
             Image(systemName: core.chatRunning ? "stop.circle.fill" : "play.circle.fill")
                 .font(.title2)
                 .foregroundColor(core.chatRunning ? .red : .green)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill((core.chatRunning ? Color.red : Color.green).opacity(0.12)))
         }
         .buttonStyle(.borderless)
         .help(core.chatRunning ? "Over chat" : "Start chat")
@@ -105,7 +107,10 @@ extension ChatView {
 
     var refreshIcon: some View {
         Button { core.refreshChat() } label: {
-            Image(systemName: "arrow.triangle.2.circlepath").font(.title3)
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.title3)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.accentColor.opacity(0.12)))
         }
         .buttonStyle(.borderless)
         .disabled(!core.chatRunning)
@@ -123,7 +128,10 @@ extension ChatView {
 
     var clearIcon: some View {
         Button(role: .destructive) { core.clearChatHistory() } label: {
-            Image(systemName: "trash").font(.title3)
+            Image(systemName: "trash")
+                .font(.title3)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.red.opacity(0.12)))
         }
         .buttonStyle(.borderless)
         .disabled(core.chatMessages.isEmpty)
