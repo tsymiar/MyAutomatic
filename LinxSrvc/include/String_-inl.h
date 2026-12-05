@@ -200,17 +200,21 @@ inline String_s String_s::trim_()
             break;
         }
     }
-    // 空串时 len-1 会无符号下溢
-    for (i = (len == 0) ? 0 : len - 1; i > 0; i--) {
+    if (i == len) {                         // empty or all-space string
+        return String_s("");
+    }
+    for (i = len - 1; i > j; i--) {         // scan the tail only down to j
         if (m_data[i] != ' ') {
             k = i;
             break;
         }
     }
+    if (i == j) {                           // single non-space char at j
+        k = j;
+    }
     len = k - j + 1;
     char* str = new char[len + 1];
-    strcpy_(str, m_data + j, len);
-    str[len] = '\0';
+    strcpy_(str, m_data + j, static_cast<int>(len) + 1);    // strcpy_ takes capacity, not count
     return str;
 }
 
@@ -239,7 +243,7 @@ inline String_s String_s::replace_(char old, char dst)
 {
     size_t len = strlen_(m_data);
     char* tmp = new char[len + 1];
-    strcpy_(tmp, m_data, len);
+    strcpy_(tmp, m_data, static_cast<int>(len) + 1);
     for (unsigned int i = 0; i < len; i++) {
         if (m_data[i] == old) {
             tmp[i] = dst;
@@ -264,7 +268,7 @@ inline String_s String_s::reverse_()
 {
     size_t len = strlen_(m_data);
     char* tmp = new char[len + 1];
-    strcpy_(tmp, m_data, len);
+    strcpy_(tmp, m_data, static_cast<int>(len) + 1);
     for (unsigned int i = 0; i < len / 2; i++) {
         char t = tmp[i];
         tmp[i] = tmp[len - i - 1]; tmp[len - i - 1] = t;
@@ -295,7 +299,7 @@ inline String_s String_s::toLowerCase_()
 {
     size_t len = strlen_(m_data);
     char* tmp = new char[len + 1];
-    strcpy_(tmp, m_data, len);
+    strcpy_(tmp, m_data, static_cast<int>(len) + 1);
     for (unsigned int i = 0; i < len; i++) {
         char up = m_data[i];
         if (up >= 65 && up <= 90) {
@@ -312,7 +316,7 @@ inline String_s String_s::toUpperCase_()
 {
     size_t len = strlen_(m_data);
     char* tmp = new char[len + 1];
-    strcpy_(tmp, m_data, len);
+    strcpy_(tmp, m_data, static_cast<int>(len) + 1);
     for (unsigned int i = 0; i < len; i++) {
         char low = m_data[i];
         if (low >= 97 && low <= 122) {

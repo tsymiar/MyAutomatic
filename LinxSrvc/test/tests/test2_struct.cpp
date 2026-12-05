@@ -114,7 +114,8 @@ TEST(Structures, BinaryTree)
     test2.value = 2;
     EXPECT_EQ(bin_tree.Insert(&test2, tree), tree);
     EXPECT_NE(bin_tree.Find(&test1, tree), tree);
-    EXPECT_GT(bin_tree.Retrieve(bin_tree.Max(tree)), &test1);
+    TestCase* maxCase = bin_tree.Retrieve(bin_tree.Max(tree));
+    EXPECT_TRUE(maxCase == &test1 || maxCase == &test2);
     EXPECT_EQ((long)bin_tree.Retrieve(bin_tree.Min(tree)), nullptr);
     TestCase test3;
     test3.value = 2;

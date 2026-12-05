@@ -320,14 +320,14 @@ void render_frame()
 {
     struct gbm_bo* bo = gbm_surface_lock_front_buffer(g_drm.gbm_surf);
     if (!bo) return;
-    uint32_t handle = gbm_bo_get_handle(bo).u32;
-    uint32_t pitch = gbm_bo_get_stride(bo);
 
     uint32_t fb = 0;
     auto it = g_drm.framebuffers.find(bo);
     if (it != g_drm.framebuffers.end()) {
         fb = it->second;
     } else {
+        uint32_t handle = gbm_bo_get_handle(bo).u32;
+        uint32_t pitch = gbm_bo_get_stride(bo);
         if (drmModeAddFB(g_drm.fd, g_drm.mode.hdisplay, g_drm.mode.vdisplay,
                 24, 32, pitch, handle, &fb) != 0) {
             std::cerr << "drmModeAddFB failed: " << strerror(errno) << std::endl;
