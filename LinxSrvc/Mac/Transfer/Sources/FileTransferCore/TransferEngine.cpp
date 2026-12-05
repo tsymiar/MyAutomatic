@@ -772,6 +772,9 @@ void TransferEngine::broadcastLoop()
     int burst = 3;
     int primaryFailures = 0;
     bool primaryUnreachable = false;
+    constexpr auto kBeaconLogInterval = std::chrono::seconds(30);
+    auto lastBeaconLog = std::chrono::steady_clock::now() - kBeaconLogInterval;
+    unsigned long long beaconLogSeq = 0;
     while (m_broadcastRunning.load()) {
         if (!primaryUnreachable) {
             ssize_t sent = sendto(m_broadcastSock, payload.c_str(), payload.size(), 0,
@@ -791,7 +794,12 @@ void TransferEngine::broadcastLoop()
                 }
             } else {
                 primaryFailures = 0;
-                LOG_DBG("broadcast beacon sent: '%s'", payload.c_str());
+                auto current = std::chrono::steady_clock::now();
+                if (current - lastBeaconLog >= kBeaconLogInterval) {
+                    lastBeaconLog = current;
+                    LOG_DBG("broadcast beacon sent #%llu: '%s'",
+                        ++beaconLogSeq, payload.c_str());
+                }
             }
         }
         if (hasSubnet) {

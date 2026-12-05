@@ -6,14 +6,21 @@ ABS_GEN := $(abspath $(GEN))
 RDMA=$(shell echo $(shell pwd) | awk -F '/' '{print $$NF}')
 FILES := $(wildcard *.c)
 TARGETS := $(patsubst %.c,%,$(FILES))
+CC ?= gcc
 CFLAGS ?= -g -Wall -Wextra
 LDLIBS := -lrdmacm -libverbs
+# Compile/link probe: rdma_cma.h, verbs.h and both libraries must be present.
+RDMA_PROBE := printf '\#include <rdma/rdma_cma.h>\n\#include <infiniband/verbs.h>\nint main(void){return 0;}\n' | $(CC) -x c - $(LDLIBS) -o /dev/null
 
 define FILE_TARGET
 $(RDMA)_$(1): $(2)
-	@mkdir -p $(ABS_GEN)
-	@$(CC) $(CFLAGS) -o $(ABS_GEN)/$(RDMA)_$(1).exe $(2) $(LDLIBS)
-	@echo "-- Built: \033[1m$(RDMA)_$(1)\033[0m"
+	@if ! $(RDMA_PROBE) >/dev/null 2>&1; then \
+		echo "\033[1;33mWarning\033[0m: RDMA headers/libs not found, skip $(RDMA)_$(1)"; \
+	else \
+		mkdir -p $(ABS_GEN) && \
+		$(CC) $(CFLAGS) -o $(ABS_GEN)/$(RDMA)_$(1).exe $(2) $(LDLIBS) && \
+		echo "-- Built: \033[1m$(RDMA)_$(1)\033[0m"; \
+	fi
 endef
 
 $(foreach file,$(FILES), \

@@ -85,10 +85,22 @@ all:
 	@$(MAKE) dirty || true
 ifneq ($(OS), )
 	@echo "\033[4;3mMaking $(OS) drivers\033[0m"
-	@$(MAKE) -C chsdev KNLDIR=$(BUILD) || $(call BuildWarning,chsdev)
-	@$(MAKE) -C virtex KNLDIR=$(BUILD) || $(call BuildWarning,virtex)
+	@if [ -d "$(BUILD)" ]; then \
+		$(MAKE) -C chsdev KNLDIR=$(BUILD) || $(call BuildWarning,chsdev); \
+	else \
+		echo "$(BUILD) doesn't exist, skip chsdev"; \
+	fi
+	@if [ -d "$(BUILD)" ]; then \
+		$(MAKE) -C virtex KNLDIR=$(BUILD) || $(call BuildWarning,virtex); \
+	else \
+		echo "$(BUILD) doesn't exist, skip virtex"; \
+	fi
 	@$(MAKE) RDMA || true
-	@$(MAKE) -C phm2f KNLDIR=$(BUILD) || $(call BuildWarning,phm2f)
+	@if [ -d "$(BUILD)" ]; then \
+		$(MAKE) -C phm2f KNLDIR=$(BUILD) || $(call BuildWarning,phm2f); \
+	else \
+		echo "$(BUILD) doesn't exist, skip phm2f"; \
+	fi
 	@$(MAKE) chstest || true
 ifeq ($(OS), Linux)
 	@echo "\033[4;3mMaking v4l2 tools\033[0m"
@@ -99,10 +111,9 @@ endif
 	@echo "\033[4;3mMaking pipe & fifo\033[0m"
 	@$(MAKE) pipefifo || true
 clean:
-	@rm -f "$(GEN)/chigpio"* "$(GEN)/mes909"* "$(GEN)/dirtyhack"* "$(GEN)/chstest"*
-	@rm -f "$(GEN)/VideoCapture"* "$(GEN)/imgfilesnap"* "$(GEN)/pipefifo"*
-	@rm -f "$(GEN)/rdma_"*.exe "$(GEN)/test_phm2f"*
-	@rm -f *.o *.mod.c Module.symvers modules.order .tmp_*
+	@rm -rf "$(GEN)/chigpio"* "$(GEN)/mes909"* "$(GEN)/dirtyhack"* "$(GEN)/chstest"*
+	@rm -rf "$(GEN)/VideoCapture"* "$(GEN)/imgfilesnap"* "$(GEN)/pipefifo"*
+	@rm -rf "$(GEN)/rdma_"*.exe "$(GEN)/test_phm2f"*
 ifeq ($(shell uname), Linux)
 	@$(MAKE) -C chsdev clean || true
 	@$(MAKE) -C virtex clean || true
@@ -111,3 +122,4 @@ ifeq ($(shell uname), Linux)
 endif
 	@find chsdev phm2f virtex rdma -maxdepth 1 -type f \( -name '*.o' -o -name '*.ko' -o -name '*.mod' -o -name '*.mod.c' -o -name '.*.cmd' -o -name 'Module.symvers' -o -name 'modules.order' -o -name '.tmp_*' -o -name '*.symvers' -o -name 'compile_commands.json' \) -delete
 	@rm -f "$(KO)/chsdev.ko" "$(KO)/virtexdrv.ko" "$(KO)/phy_mem.ko"
+	@rm -f *.o *.mod.c Module.symvers modules.order .tmp_*

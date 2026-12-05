@@ -431,6 +431,32 @@ string DetectRepoRoot()
     return root;
 }
 
+// architecture.html lives beside the webevs source (LinxSrvc/), outside the
+// gh-pages frontend export. Serve it directly instead of relying on that branch.
+string ResolveArchitectureHtml()
+{
+    const char* env = getenv("WEBEV_ARCH_HTML");
+    if (env != nullptr && env[0] != '\0') {
+        return string(env);
+    }
+    const string root = DetectRepoRoot();
+    if (!root.empty()) {
+        const string html = root + "/LinxSrvc/architecture.html";
+        struct stat st = { };
+        if (stat(html.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            return html;
+        }
+    }
+    const char* candidates[] = { "./architecture.html", "../architecture.html" };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        struct stat st = { };
+        if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode)) {
+            return string(candidates[i]);
+        }
+    }
+    return "";
+}
+
 // ".." would make the "rm -rf" below escape the working directory, and "/"
 // would remove the filesystem root
 bool IsSafeWorkdir(const string& dir)
@@ -558,6 +584,24 @@ void GenericHandler(struct evhttp_request* req_ptr, void* param)
     const char* payload = body.c_str();
     Message("%s %s\trequest from: %s:%d\n[ %s ]", GetMethodName(method), url.c_str(), address, port, payload);
     vector<string> list = parseUri(url);
+    string surl = url;
+    size_t lastSlash = surl.find_first_of("?#");
+    if (lastSlash != string::npos) {
+        surl.resize(lastSlash);
+    }
+    if (method == EVHTTP_REQ_GET
+        && (surl == "/architecture.html" || surl == "/architecture")) {
+        const string file = ResolveArchitectureHtml();
+        struct stat info = { };
+        if (!file.empty() && stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
+            SendFrontendFile(req_ptr, file, info);
+        } else {
+            Warning("[404] architecture.html not found");
+            SendFrontend(req_ptr, "404 architecture.html Not Found\n", HTTP_NOTFOUND,
+                "text/plain; charset=utf-8");
+        }
+        return;
+    }
     // serve frontend files first, registered APIs keep the legacy path
     if (!IsDynamicUri(list, method) && ServeFrontend(req_ptr, url)) {
         return;

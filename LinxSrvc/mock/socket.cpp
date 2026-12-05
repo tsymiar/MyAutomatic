@@ -33,15 +33,15 @@ enum TCPUDP {
 };
 
 struct RuntimeState {
-    float fBps = 0;
-    float progress = 0;
-    bool bserv = false;
+    atomic<float> fBps{ 0 };
+    atomic<float> progress{ 0 };
+    volatile sig_atomic_t bserv = 0;
     volatile sig_atomic_t running = 1;
-    bool dealFile = false;
+    volatile sig_atomic_t dealFile = 0;
     TCPUDP how = TCP;
     FILE* filep = NULL;
-    int fileno = -1;
-    int sock = -1;
+    volatile sig_atomic_t fileno = -1;
+    volatile sig_atomic_t sock = -1;
     int port = 8899;
 } g_state;
 
@@ -92,7 +92,7 @@ struct Message {
         if (addr == nullptr) {
             return false;
         }
-        memcpy(addr, data, len);
+        if (len > 0) memcpy(addr, data, len);
         size = static_cast<int>(len);
         sock = fd;
         return true;
@@ -153,6 +153,30 @@ void wait(unsigned int tms)
     }
 }
 
+// TCP sends may be partial; retry until everything is queued or a real error occurs.
+bool sendAll(int fd, const char* data, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, data + sent, len - sent, 0);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+static void closeRecvFile()
+{
+    if (g_state.filep != NULL) {
+        fclose(g_state.filep);
+        g_state.filep = NULL;
+    }
+}
+
 // Async-signal-safe: flip the flag and close the fd only; stdio and exit stay
 // on the main flow. The interactive client blocks on stdin, which cannot be
 // woken by a flag, so it hard-exits here; a second Ctrl-C forces any stuck path.
@@ -176,10 +200,7 @@ void signal_stop(int)
 // Main-thread cleanup: flush and close what the signal handler must not touch.
 void cleanupState()
 {
-    if (g_state.dealFile && g_state.filep != NULL) {
-        fclose(g_state.filep);
-        g_state.filep = NULL;
-    }
+    closeRecvFile();
     if (g_state.sock != -1) {
         close(g_state.sock);
         g_state.sock = -1;
@@ -330,15 +351,15 @@ int server(int argc, char* argv[])
                 FD_SET(csock, &fds);
                 timeout.tv_sec = 0;
                 timeout.tv_usec = 3000;
-                int ready = select(csock + 1, &fds, NULL, NULL, &timeout);
-                if (ready < 0) {
+                int status = select(csock + 1, &fds, NULL, NULL, &timeout);
+                if (status < 0) {
                     if (errno == EINTR) {
                         continue;
                     }
                     perror("select");
                     break;
                 }
-                if (ready == 0 || !FD_ISSET(csock, &fds)) {
+                if (status == 0 || !FD_ISSET(csock, &fds)) {
                     continue;
                 }
                 ssize_t rcvlen = ::recv(csock, reinterpret_cast<char*>(msgbuf.data()), static_cast<size_t>(pkgsize), 0);
@@ -350,18 +371,13 @@ int server(int argc, char* argv[])
                         size_t i_write_count = fwrite(msgbuf.data(), 1, static_cast<size_t>(rcvlen), g_state.filep);
                         if (i_write_count != static_cast<size_t>(rcvlen)) {
                             fprintf(stderr, "recv data write failed: %s, write(count=%zu,size=%zd).\n", strerror(errno), i_write_count, rcvlen);
-                            fclose(g_state.filep);
-                            g_state.filep = NULL;
+                            closeRecvFile();
                         } else if (rcvlen < 0x10000) {
                             fsync(fileno(g_state.filep));   // Flush small packets promptly
                         }
                     }
                 } else if (rcvlen == 0) {
                     sync();
-                    if (g_state.filep) {
-                        fclose(g_state.filep);
-                        g_state.filep = NULL;
-                    }
                     cout << "\nrcvd total size: " << total << endl;
                     close(csock);
                     cout << "lose connection(" << csock << ")" << endl;
@@ -373,13 +389,20 @@ int server(int argc, char* argv[])
                     break;
                 }
             }
+            closeRecvFile();
         } else {
             FD_ZERO(&fds);
             FD_SET(ssock, &fds);
             timeout.tv_sec = 0;
             timeout.tv_usec = 3000;
-            if (select(ssock + 1, &fds, NULL, NULL, &timeout) > 0) {
-                if (FD_ISSET(ssock, &fds) > 0) {
+            int status = select(ssock + 1, &fds, NULL, NULL, &timeout);
+            if (status < 0) {
+                if (errno == EINTR) continue;
+                perror("select");
+                break;
+            }
+            if (status > 0) {
+                if (FD_ISSET(ssock, &fds)) {
                     ssize_t rcvlen = 0;
                     struct sockaddr_in loc;
                     socklen_t loclen = sizeof(loc);
@@ -491,6 +514,7 @@ int client(int argc, char* argv[])
         int ret = connect(ssock, reinterpret_cast<struct sockaddr*>(&local), sizeof(local));
         if (ret == -1) {
             perror("connect");
+            close(ssock);
             return -1;
         }
     } else {
@@ -522,12 +546,11 @@ int client(int argc, char* argv[])
                         wait(1);
                         continue;
                     }
-                    if (msg.sock > 0 && msg.size > 0 && msg.addr != nullptr) {
-                        ssize_t bytes = send(msg.sock, msg.addr, static_cast<size_t>(msg.size), 0);
-                        if (bytes < 0) {
+                    if (msg.sock >= 0 && msg.size > 0 && msg.addr != nullptr) {
+                        if (!sendAll(msg.sock, msg.addr, static_cast<size_t>(msg.size))) {
                             fprintf(stderr, "send failed, socket=%d, size=%d.\n", msg.sock, msg.size);
                         } else {
-                            total += static_cast<uint64_t>(bytes);
+                            total += static_cast<uint64_t>(msg.size);
                         }
                     }
                     msg.release();
@@ -549,8 +572,7 @@ int client(int argc, char* argv[])
                 len = msgbuf.size() - 1;
             len += 1;                                 // include the terminator
             if (g_state.how == TCP) {
-                ssize_t bytes = send(ssock, msgbuf.data(), len, 0);
-                if (bytes < 0) {
+                if (!sendAll(ssock, msgbuf.data(), len)) {
                     perror("send");
                     continue;
                 }
@@ -592,16 +614,15 @@ int client(int argc, char* argv[])
                         }
                         queuePush(std::move(msg));
                     } else {
-                        ssize_t bytes = send(ssock, msgbuf.data(), static_cast<size_t>(rdsize), 0);
-                        if (bytes < 0) {
+                        if (!sendAll(ssock, msgbuf.data(), static_cast<size_t>(rdsize))) {
                             perror("send");
                             if (!g_state.running) {     // fd closed by the signal handler
                                 break;
                             }
                             continue;
                         }
-                        sentSize += static_cast<uint64_t>(bytes);
-                        calcsize += static_cast<uint64_t>(bytes);
+                        sentSize += static_cast<uint64_t>(rdsize);
+                        calcsize += static_cast<uint64_t>(rdsize);
                         if (getUsecTime() - current > 1000000ULL) {
                             g_state.fBps = static_cast<float>(calcsize) / static_cast<float>(getUsecTime() - current) * 1000000.f;
                             g_state.progress = static_cast<float>(sentSize) / static_cast<float>(total);
@@ -643,46 +664,44 @@ int client(int argc, char* argv[])
 
 int main(int argc, char* argv[])
 {
-    thread task(
-        [&]() -> void {
-            float lastValue = 0;
-            string lastUnit = "";
-            while (g_state.running) {
-                float value = 0;
-                string unit = "B/s";
-                if (g_state.fBps >= 1000000 && ((int)g_state.fBps) % 1000000 > 0) {
-                    value = g_state.fBps / 1000000.f;
-                    unit = "MB/s";
-                } else if (g_state.fBps >= 1000 && ((int)g_state.fBps) % 1000 > 0) {
-                    value = g_state.fBps / 1000.f;
-                    unit = "KB/s";
-                } else {
-                    value = g_state.fBps;
-                }
-                if (g_state.bserv) {
-                    if (lastValue != value || lastUnit != unit) {
-                        fprintf(stdout, "recvd speed %.3f %s\r", static_cast<double>(value), unit.c_str());
-                        fflush(stdout);
-                        lastValue = value;
-                        lastUnit = unit;
-                    }
-                } else {
-                    if (lastValue != value || lastUnit != unit) {
-                        fprintf(stdout, "sent %3.3f%% speed %.3f %s\r",
-                            static_cast<double>(g_state.progress) * 100.0,
-                            static_cast<double>(value), unit.c_str());
-                        fflush(stdout);
-                        lastValue = value;
-                        lastUnit = unit;
-                    }
-                }
-                wait(10);
-            }
-        });
-    if (task.joinable()) {
-        task.detach();
-    }
+    signal(SIGPIPE, SIG_IGN);       // a closed peer must not kill the process mid-send
     signal(SIGINT, signal_stop);
+
+    thread task([]() -> void {
+        float lastValue = 0;
+        string lastUnit = "";
+        while (g_state.running) {
+            const float fBps = g_state.fBps.load();
+            float value = fBps;
+            string unit = "B/s";
+            if (fBps >= 1000000.f) {
+                value = fBps / 1000000.f;
+                unit = "MB/s";
+            } else if (fBps >= 1000.f) {
+                value = fBps / 1000.f;
+                unit = "KB/s";
+            }
+            if (g_state.bserv) {
+                if (lastValue != value || lastUnit != unit) {
+                    fprintf(stdout, "recvd speed %.3f %s\r", static_cast<double>(value), unit.c_str());
+                    fflush(stdout);
+                    lastValue = value;
+                    lastUnit = unit;
+                }
+            } else {
+                if (lastValue != value || lastUnit != unit) {
+                    fprintf(stdout, "sent %3.3f%% speed %.3f %s\r",
+                        static_cast<double>(g_state.progress.load()) * 100.0,
+                        static_cast<double>(value), unit.c_str());
+                    fflush(stdout);
+                    lastValue = value;
+                    lastUnit = unit;
+                }
+            }
+            wait(10);
+        }
+        });
+
     int status = 0;
 #ifndef CLIENT
     status = server(argc, argv);
@@ -690,5 +709,6 @@ int main(int argc, char* argv[])
     status = client(argc, argv);
 #endif
     g_state.running = false;
+    if (task.joinable()) task.join();
     return status;
 }

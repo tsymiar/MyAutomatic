@@ -1,7 +1,10 @@
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <queue>
 #include <stdexcept>
@@ -117,12 +120,23 @@ struct drm_context {
     drmModeModeInfo mode{};
     gbm_device* gbm_dev = nullptr;
     gbm_surface* gbm_surf = nullptr;
+    std::map<gbm_bo*, uint32_t> framebuffers;
 } g_drm;
 
 GLuint textureID = 0;
 EGLDisplay eglDpy = EGL_NO_DISPLAY;
 EGLContext eglCtx = EGL_NO_CONTEXT;
 EGLSurface eglSurf = EGL_NO_SURFACE;
+
+struct NvBufSurfaceHolder {
+    NvBufSurface* surface = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    ~NvBufSurfaceHolder()
+    {
+        if (surface) NvBufSurfaceDestroy(surface);
+    }
+} g_rgbSurface;
 
 void init_drm()
 {
@@ -227,6 +241,14 @@ void init_drm()
 }
 void cleanup_drm()
 {
+    for (auto& entry : g_drm.framebuffers) {
+        drmModeRmFB(g_drm.fd, entry.second);
+    }
+    g_drm.framebuffers.clear();
+    if (g_drm.gbm_surf) {
+        gbm_surface_destroy(g_drm.gbm_surf);
+        g_drm.gbm_surf = nullptr;
+    }
     if (g_drm.conn) {
         drmModeFreeConnector(g_drm.conn);
         g_drm.conn = nullptr;
@@ -297,19 +319,29 @@ void init_egl()
 void render_frame()
 {
     struct gbm_bo* bo = gbm_surface_lock_front_buffer(g_drm.gbm_surf);
+    if (!bo) return;
     uint32_t handle = gbm_bo_get_handle(bo).u32;
     uint32_t pitch = gbm_bo_get_stride(bo);
 
-    // create DRM framebuffer
-    uint32_t fb;
-    drmModeAddFB(g_drm.fd, g_drm.mode.hdisplay, g_drm.mode.vdisplay,
-        24, 32, pitch, handle, &fb);
+    uint32_t fb = 0;
+    auto it = g_drm.framebuffers.find(bo);
+    if (it != g_drm.framebuffers.end()) {
+        fb = it->second;
+    } else {
+        if (drmModeAddFB(g_drm.fd, g_drm.mode.hdisplay, g_drm.mode.vdisplay,
+                24, 32, pitch, handle, &fb) != 0) {
+            std::cerr << "drmModeAddFB failed: " << strerror(errno) << std::endl;
+            gbm_surface_release_buffer(g_drm.gbm_surf, bo);
+            return;
+        }
+        g_drm.framebuffers.emplace(bo, fb);
+    }
 
-    // set CRTC
-    drmModeSetCrtc(g_drm.fd, g_drm.crtc_id, fb,
-        0, 0, &g_drm.conn->connector_id, 1, &g_drm.mode);
+    if (drmModeSetCrtc(g_drm.fd, g_drm.crtc_id, fb,
+            0, 0, &g_drm.conn->connector_id, 1, &g_drm.mode) != 0) {
+        std::cerr << "drmModeSetCrtc failed: " << strerror(errno) << std::endl;
+    }
 
-    // swap buffer
     eglSwapBuffers(eglDpy, eglSurf);
     gbm_surface_release_buffer(g_drm.gbm_surf, bo);
 }
@@ -496,17 +528,19 @@ private:
 
 void convertNV12toRGB(NvBufSurface* src, uint8_t* dst)
 {
-    // Make sure the current context is released
-    if (eglDpy != EGL_NO_DISPLAY && eglCtx != EGL_NO_CONTEXT) {
+    if (eglDpy != EGL_NO_DISPLAY && eglCtx != EGL_NO_CONTEXT
+        && eglGetCurrentContext() != eglCtx) {
         if (!eglMakeCurrent(eglDpy, eglSurf, eglSurf, eglCtx)) {
             std::cerr << "Failed to make EGL context current: "
                 << eglGetError() << std::endl;
             return;
         }
     }
-    // Configure transformation parameters
-    NvBufSurfTransformRect src_rect = { 0, 0, src->surfaceList[0].width, src->surfaceList[0].height };
-    NvBufSurfTransformRect dst_rect = { 0, 0, src->surfaceList[0].width, src->surfaceList[0].height };
+
+    const uint32_t w = src->surfaceList[0].width;
+    const uint32_t h = src->surfaceList[0].height;
+    NvBufSurfTransformRect src_rect = { 0, 0, w, h };
+    NvBufSurfTransformRect dst_rect = { 0, 0, w, h };
     NvBufSurfTransformParams transformParams = {
         .transform_flag = NVBUFSURF_TRANSFORM_CROP_SRC | NVBUFSURF_TRANSFORM_CROP_DST,
         .transform_flip = NvBufSurfTransform_None,
@@ -514,49 +548,56 @@ void convertNV12toRGB(NvBufSurface* src, uint8_t* dst)
         .src_rect = &src_rect,
         .dst_rect = &dst_rect
     };
-    // Create destination surface
-    NvBufSurfaceCreateParams createParams = {
-        .gpuId = 0,
-        .width = src->surfaceList[0].width,
-        .height = src->surfaceList[0].height,
-        .size = 0,
-        .isContiguous = 0,
-        .colorFormat = NVBUF_COLOR_FORMAT_RGB,
-        .layout = NVBUF_LAYOUT_PITCH,
-        .memType = NVBUF_MEM_DEFAULT
-    };
 
-    NvBufSurface* dstSurface;
-    if (NvBufSurfaceCreate(&dstSurface, 1, &createParams) != 0)
-        throw std::runtime_error("Create surface failed");
-
-    // Perform transformation
-    if (NvBufSurfTransform(src, dstSurface, &transformParams) != 0) {
-        NvBufSurfaceDestroy(dstSurface);
-        throw std::runtime_error("Transform failed");
+    if (!g_rgbSurface.surface || g_rgbSurface.width != w || g_rgbSurface.height != h) {
+        if (g_rgbSurface.surface) {
+            NvBufSurfaceDestroy(g_rgbSurface.surface);
+            g_rgbSurface.surface = nullptr;
+        }
+        NvBufSurfaceCreateParams createParams = {
+            .gpuId = 0,
+            .width = w,
+            .height = h,
+            .size = 0,
+            .isContiguous = 0,
+            .colorFormat = NVBUF_COLOR_FORMAT_RGB,
+            .layout = NVBUF_LAYOUT_PITCH,
+            .memType = NVBUF_MEM_DEFAULT
+        };
+        if (NvBufSurfaceCreate(&g_rgbSurface.surface, 1, &createParams) != 0)
+            throw std::runtime_error("Create surface failed");
+        g_rgbSurface.width = w;
+        g_rgbSurface.height = h;
     }
+    NvBufSurface* dstSurface = g_rgbSurface.surface;
 
-    // Map memory
+    if (NvBufSurfTransform(src, dstSurface, &transformParams) != 0)
+        throw std::runtime_error("Transform failed");
+
     NvBufSurfaceMap(dstSurface, 0, 0, NVBUF_MAP_READ);
     size_t copy_size = static_cast<size_t>(dstSurface->surfaceList[0].dataSize);
-    // pitch padding may exceed w*h*3; never copy past dst
-    if (copy_size > static_cast<size_t>(dstSurface->surfaceList[0].width)
-        * dstSurface->surfaceList[0].height * 3)
-        copy_size = static_cast<size_t>(dstSurface->surfaceList[0].width)
-        * dstSurface->surfaceList[0].height * 3;
+    if (copy_size > static_cast<size_t>(w) * h * 3)
+        copy_size = static_cast<size_t>(w) * h * 3;
     memcpy(dst, dstSurface->surfaceList[0].dataPtr, copy_size);
-
-    // Clean up resources
     NvBufSurfaceUnMap(dstSurface, 0, 0);
-    NvBufSurfaceDestroy(dstSurface);
 }
 
 void updateTexture(uint8_t* data)
 {
+    static int tex_width = 0;
+    static int tex_height = 0;
     glBindTexture(GL_TEXTURE_2D, textureID);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB,
-        video_width, video_height, 0,
-        GL_RGB, GL_UNSIGNED_BYTE, data);
+    if (tex_width != video_width || tex_height != video_height) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB,
+            video_width, video_height, 0,
+            GL_RGB, GL_UNSIGNED_BYTE, data);
+        tex_width = video_width;
+        tex_height = video_height;
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+            video_width, video_height,
+            GL_RGB, GL_UNSIGNED_BYTE, data);
+    }
 }
 
 #else
@@ -567,32 +608,58 @@ struct FFmpegDecoder {
 
     explicit FFmpegDecoder(const char* filename)
     {
-        avformat_open_input(&fmt_ctx, filename, nullptr, nullptr);
-        avformat_find_stream_info(fmt_ctx, nullptr);
+        if (avformat_open_input(&fmt_ctx, filename, nullptr, nullptr) < 0)
+            throw std::runtime_error("Open video file failed");
+        if (avformat_find_stream_info(fmt_ctx, nullptr) < 0)
+            throw std::runtime_error("Find stream info failed");
 
-        for (unsigned i = 0; fmt_ctx != NULL && i < fmt_ctx->nb_streams; i++) {
-            if (fmt_ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-                video_stream = i;
-                const AVCodec* codec = avcodec_find_decoder(
-                    fmt_ctx->streams[i]->codecpar->codec_id);
-                codec_ctx = avcodec_alloc_context3(codec);
-                avcodec_parameters_to_context(codec_ctx, fmt_ctx->streams[i]->codecpar);
-                avcodec_open2(codec_ctx, codec, nullptr);
+        for (unsigned i = 0; i < fmt_ctx->nb_streams; i++) {
+            if (fmt_ctx->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+                continue;
+            const AVCodec* codec = avcodec_find_decoder(
+                fmt_ctx->streams[i]->codecpar->codec_id);
+            if (!codec) throw std::runtime_error("Unsupported video codec");
+            codec_ctx = avcodec_alloc_context3(codec);
+            if (!codec_ctx) throw std::runtime_error("Allocate codec context failed");
+            if (avcodec_parameters_to_context(codec_ctx, fmt_ctx->streams[i]->codecpar) < 0)
+                throw std::runtime_error("Copy codec parameters failed");
+            if (avcodec_open2(codec_ctx, codec, nullptr) < 0)
+                throw std::runtime_error("Open codec failed");
 
-                video_width = codec_ctx->width;
-                video_height = codec_ctx->height;
-                break;
-            }
+            video_stream = static_cast<int>(i);
+            video_width = codec_ctx->width;
+            video_height = codec_ctx->height;
+            break;
         }
+        if (video_stream < 0) throw std::runtime_error("No video stream found");
+    }
+
+    ~FFmpegDecoder()
+    {
+        if (codec_ctx) avcodec_free_context(&codec_ctx);
+        if (fmt_ctx) avformat_close_input(&fmt_ctx);
     }
 };
 
 void convertYUVtoRGB(AVFrame* frame, uint8_t* dst)
 {
-    static SwsContext* sws_ctx = sws_getContext(
-        video_width, video_height, AV_PIX_FMT_YUV420P,
-        video_width, video_height, AV_PIX_FMT_RGB24,
-        SWS_BILINEAR, nullptr, nullptr, nullptr);
+    static SwsContext* sws_ctx = nullptr;
+    static int cached_width = 0;
+    static int cached_height = 0;
+    static int cached_fmt = -1;
+    const int fmt = frame->format;
+    if (!sws_ctx || cached_width != video_width || cached_height != video_height
+        || cached_fmt != fmt) {
+        if (sws_ctx) sws_freeContext(sws_ctx);
+        sws_ctx = sws_getContext(
+            video_width, video_height, static_cast<AVPixelFormat>(fmt),
+            video_width, video_height, AV_PIX_FMT_RGB24,
+            SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!sws_ctx) throw std::runtime_error("Create sws context failed");
+        cached_width = video_width;
+        cached_height = video_height;
+        cached_fmt = fmt;
+    }
 
     uint8_t* dest[4] = { dst, nullptr, nullptr, nullptr };
     int dest_linesize[4] = { video_width * 3, 0, 0, 0 };
@@ -625,24 +692,30 @@ void videoDecodeRender(const char* filename)
 #else
         FFmpegDecoder decoder(filename);
         AVPacket pkt;
-        while (!g_renderDone.load()
+        AVFrame* frame = av_frame_alloc();
+        if (!frame) throw std::runtime_error("Allocate frame failed");
+        bool finished = false;
+        while (!finished && !g_renderDone.load()
             && av_read_frame(decoder.fmt_ctx, &pkt) >= 0) {
             if (pkt.stream_index == decoder.video_stream) {
                 avcodec_send_packet(decoder.codec_ctx, &pkt);
-                AVFrame* frame = av_frame_alloc();
-                if (avcodec_receive_frame(decoder.codec_ctx, frame) == 0) {
+                while (true) {
+                    int ret = avcodec_receive_frame(decoder.codec_ctx, frame);
+                    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
+                    if (ret < 0) throw std::runtime_error("Decode frame failed");
                     uint8_t* rgb = new uint8_t[video_width * video_height * 3];
                     convertYUVtoRGB(frame, rgb);
                     if (!pushFrame(rgb)) {
-                        av_frame_free(&frame);
-                        av_packet_unref(&pkt);
+                        av_frame_unref(frame);
+                        finished = true;
                         break;
                     }
+                    av_frame_unref(frame);
                 }
-                av_frame_free(&frame);
             }
             av_packet_unref(&pkt);
         }
+        av_frame_free(&frame);
 #endif
     } catch (const std::exception& e) {
         std::cerr << "Decode fail: " << e.what() << std::endl;

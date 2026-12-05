@@ -73,7 +73,7 @@ static inline int write_pipe(const struct PipeFifo* _pipe)
 
 static inline struct PipeFifo read_pipe(struct PipeFifo* _pipe)
 {
-    struct PipeFifo pipe = { 0, -1, NULL };
+    struct PipeFifo pipe = { .value = 0, .flag = -1, .reserve = NULL };
     struct PipeFifoWire wire;
     char* p = (char*)&wire;
     size_t left = sizeof(wire);
@@ -150,7 +150,7 @@ static inline int write_fifo(const struct PipeFifo* fifo)
 
 static inline struct PipeFifo read_fifo(long long flag)
 {
-    struct PipeFifo fifo = { -1, -1, NULL };
+    struct PipeFifo fifo = { .value = -1, .flag = -1, .reserve = NULL };
     struct PipeFifoWire wire;
     struct stat status;
     int fio;
