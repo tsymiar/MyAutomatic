@@ -1,4 +1,4 @@
-# data/dataset.py
+# corpus/dataset.py
 import json
 import os
 # import torch

@@ -15,7 +15,7 @@ from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
 # 添加项目根目录到路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from data.dataset import ConversationDataset
+from corpus.dataset import ConversationDataset
 from scripts.utils.model_utils import load_base_model, load_tokenizer
 
 def load_config(config_path):

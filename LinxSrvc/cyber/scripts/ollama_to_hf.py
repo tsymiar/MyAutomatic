@@ -27,6 +27,7 @@ _FORBIDDEN_PATH_PREFIXES = [
 
 # 允许执行的程序白名单
 _ALLOWED_BINARIES = {
+    "echo",
     "git",
     "ollama",
     "python",

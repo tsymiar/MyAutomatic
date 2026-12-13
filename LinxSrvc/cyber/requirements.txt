@@ -13,3 +13,13 @@ tqdm
 scikit-learn
 llama-cpp-python
 safetensors
+Pillow>=9.0.0
+
+# 聊天记录导入的 OCR 引擎无需 Python 包，满足其一即可：
+#   macOS 自带 Vision: xcode-select --install（推荐，中文效果好，仅 macOS）
+#   tesseract: macOS `brew install tesseract tesseract-lang`
+#              Linux `apt install tesseract-ocr tesseract-ocr-chi-sim`
+#              Arch  `pacman -S tesseract tesseract-data-chi_sim`
+#              Windows 装 tesseract 并加入 PATH（或设 TESSDATA_PREFIX）
+# PDF 若是「截图转 PDF」可直接抽取内嵌位图（跨平台）；否则需 poppler（pdftoppm）
+# 或 ghostscript（gs）整页渲染

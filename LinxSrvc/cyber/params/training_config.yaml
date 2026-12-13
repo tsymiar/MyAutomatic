@@ -1,7 +1,7 @@
 # 数据配置
 data:
-  train_path: "data/processed/train.txt"      # 训练数据文件
-  val_path: "data/processed/check.txt"        # 验证数据文件
+  train_path: "corpus/processed/train.txt"      # 训练数据文件
+  val_path: "corpus/processed/check.txt"        # 验证数据文件
   max_seq_length: 1024
   num_workers: 4
   data_format: "sharegpt"                     # 可选: "raw", "sharegpt", "alpaca"

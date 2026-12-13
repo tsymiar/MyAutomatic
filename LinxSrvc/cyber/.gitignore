@@ -3,3 +3,4 @@
 models/*
 outputs
 logs
+chat/

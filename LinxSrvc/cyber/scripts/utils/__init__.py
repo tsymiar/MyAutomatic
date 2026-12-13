@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # scripts/utils/__init__.py
-"""工具函数包"""
+"""工具函数包
 
-# 从 model_utils 导入模型加载函数
-from .model_utils import load_tokenizer, load_base_model, load_lora_model
-
-# 从 data_utils 导入数据处理函数
+model_utils 依赖 torch，这里按需懒加载——只做数据处理（如 prepare_data.py）时无需安装 torch。
+"""
 from .data_utils import clean_text, convert_raw_to_sharegpt
 
 __all__ = [
@@ -16,3 +14,12 @@ __all__ = [
     'convert_raw_to_sharegpt',
 ]
 
+_MODEL_ATTRS = {'load_tokenizer', 'load_base_model', 'load_lora_model'}
+
+
+def __getattr__(name):
+    if name in _MODEL_ATTRS:
+        from . import model_utils
+
+        return getattr(model_utils, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
