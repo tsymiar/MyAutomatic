@@ -1,24 +1,161 @@
+# ==========================================
+# 双均线交易系统 - 策略配置
+# 券商仿真盘的所有参数都集中在 account 段，切换券商无需改代码
+# ==========================================
+
 # 行情配置
 market:
-  data_source: "tushare"  # tushare/akshare
-  tushare_token: "your_token"
-  
-# 交易账户
+  # auto: 有有效 Tushare token 时用 Tushare，否则自动用免 token 的新浪财经
+  # tushare / sina: 强制指定数据源
+  data_source: "auto"
+  # 建议改用环境变量 TUSHARE_TOKEN，避免把 token 提交到仓库
+  tushare_token: ""
+
+# ------------------------------------------------------------------
+# 交易账户：券商无关设计
+#
+# broker 可填四类值：
+#   1) simulated              本地撮合仿真盘（默认，零依赖，最省事）
+#   2) ctp                    SimNow CTP 期货仿真（走 WebSocket 网关）
+#   3) qmt                    QMT/miniQMT（xtquant 本地 API，A股仿真/实盘通用）
+#   4) rest 或任意券商名       通用 REST 网关；券商名需在下方 brokers 中有预设
+#
+# 新增券商：只需在 brokers 下加一段预设（填该券商的地址/字段），
+# 然后把 broker 改成那个名字即可，无需改任何 Python 代码。
+# 券商没有公开 HTTP 接口时，用 qmt（走本地客户端）或 simulated 本地撮合。
+# ------------------------------------------------------------------
 account:
-  broker: "ctp"  # ctp/htsc
-  trade_server: "tcp://180.168.146.187:10130"
-  auth_code: "000000"
+  # ---- 券商选择 ----
+  broker: "simulated"   # simulated / ctp / qmt / rest / htsc / guotai / citic / 自定义名
+
+  # ---- 初始资金与费率（本地撮合用）----
+  initial_cash: 1000000.0
+  commission_rate: 0.0003
+  stamp_duty_rate: 0.001
+  min_lot: 100
+  t_plus_1: true
+  price_limit_pct: 0.10
+
+  # ---- 连接通用参数（各实现按需读取）----
+  trade_server: "tcp://180.168.146.187:10130"   # CTP 交易前置
+  market_server: "tcp://180.168.146.187:10210"  # CTP 行情前置
   app_id: "simnow_client_test"
+  auth_code: "000000"
   user_id: "your_id"
   password: "your_pwd"
-  
+  broker_id: "9999"
+  connect_timeout: 10
+
+  simulation: true
+
+  # ---- QMT / miniQMT 配置（broker: qmt 时使用）----
+  # 通过券商 QMT 客户端的 xtquant 本地 API 接入，A股仿真/实盘通用。
+  # 前提：安装券商提供的 xtquant 包 + 启动 miniQMT 客户端 + 登录仿真账号。
+  qmt:
+    userdata_path: "D:/QMT/userdata_mini"  # miniQMT 用户数据目录(按实际改)
+    session_id: 123456                      # 会话号；多脚本并行时每个脚本必须不同
+    account_id: "1000000365"                # 资金账号(仿真盘填仿真账号)
+    account_type: "STOCK"                   # STOCK/CREDIT/HUGANGTONG/SHENGANGTONG
+    price_type: "FIX_PRICE"                 # FIX_PRICE(限价)/LATEST_PRICE/LATEST_PRICE
+    strategy_name: "dual_ma"                # 策略名(下单备注)
+
+  # ---- 账户字段映射：把券商返回的字段映射到本地标准名 ----
+  # 左侧是系统内部标准名，右侧是券商实际返回的字段名
+  account_fields:
+    total_assets: "total_assets"
+    available_cash: "available_cash"
+    position_qty: "quantity"
+    position_value: "value"
+
+  # ---- 通用 REST 网关基础配置（broker: rest 时使用）----
+  # 所有券商共享的结构，具体券商预设见下方 brokers
+  rest:
+    base_url: "https://api.broker.com"
+    timeout: 10
+    endpoints:
+      login: "/auth/login"
+      place_order: "/order/place"
+      cancel_order: "/order/cancel"
+      positions: "/account/positions"
+      account_info: "/account/info"
+    methods:
+      login: POST
+      place_order: POST
+      cancel_order: POST
+      positions: GET
+      account_info: GET
+    headers: {}
+    auth:
+      success_code: 0
+      token_path: "token"
+      token_header: "Authorization"
+      token_prefix: "Bearer "
+    response:
+      success_code: "code"
+      order_id: "order_id"
+      data: "data"
+    fields:
+      symbol: "symbol"
+      price: "price"
+      quantity: "quantity"
+      side: "side"
+      side_values: {buy: "B", sell: "S"}
+      order_type: "order_type"
+      order_type_value: "LIMIT"
+    positions:
+      symbol: "symbol"
+      quantity: "quantity"
+      value: "value"
+    account:
+      total_assets: "total_assets"
+      available_cash: "available_cash"
+
+  # ---- 多券商预设 ----
+  # broker 填下面任意名字即套用该预设；新增券商只需增加一段，无需改代码。
+  # 注意：以下为字段结构模板，实际 base_url / 端点 / 字段 按券商仿真盘文档填写。
+  brokers:
+    # 华泰（向后兼容，等价原 HTSCAPI）
+    htsc:
+      base_url: "https://api.htsc.com"
+      auth:
+        body: {user_id: "{user_id}", password: "{password}"}
+        token_path: "token"
+      fields:
+        side_values: {buy: "B", sell: "S"}
+    # 国泰君安（示例模板）
+    guotai:
+      base_url: "https://sim.gtja.com"
+      auth:
+        body: {account: "{user_id}", pwd: "{password}", app_id: "{app_id}"}
+        token_path: "data.access_token"
+      fields:
+        symbol: "code"
+        quantity: "qty"
+        side_values: {buy: "1", sell: "2"}
+      response:
+        order_id: "data.entrust_no"
+        success_code: "ret_code"
+    # 中信证券（示例模板）
+    citic:
+      base_url: "https://sim.citic.com"
+      auth:
+        body: {uid: "{user_id}", token: "{auth_code}"}
+        token_path: "accessToken"
+      fields:
+        symbol: "ticker"
+        side_values: {buy: "BUY", sell: "SELL"}
+    # 自定义券商：复制上面任一段改名即可
+    # mybroker:
+    #   base_url: "https://..."
+    #   ...
+
 # 策略参数
 strategy:
-  symbols: ["600519.SH", "000001.SZ"]
+  symbols: ["601398.SH", "000001.SZ"]
   timeframes: ["15m", "30m"]
   fast_ma: 5
   slow_ma: 20
-  
+
 # 风控参数
 risk:
   max_position_ratio: 0.5

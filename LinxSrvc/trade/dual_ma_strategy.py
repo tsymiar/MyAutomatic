@@ -37,7 +37,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -71,10 +71,13 @@ class Account:
     positions: Dict[str, Dict[str, float]] = field(default_factory=dict)
     daily_pnl: float = 0.0
     trade_history: List[Dict[str, Any]] = field(default_factory=list)
+    cash: Optional[float] = None  # 券商同步的可用资金，None 时由总资产推算
 
     @property
     def available_cash(self) -> float:
-        """可用资金"""
+        """可用资金：优先使用券商同步值，否则用总资产减持仓市值"""
+        if self.cash is not None:
+            return self.cash
         locked = sum(p.get("value", 0) for p in self.positions.values())
         return self.total_assets - locked
 
@@ -137,6 +140,7 @@ class TushareAPI(MarketDataAPI):
         self.base_url = "http://api.tushare.pro"
         self._cache: Dict[str, Any] = {}
         self._cache_time: Dict[str, float] = {}
+        self._warned: set = set()
 
     def _request(self, api_name: str, **params) -> Optional[Dict]:
         data = {
@@ -168,10 +172,17 @@ class TushareAPI(MarketDataAPI):
             self._cache_time[cache_key] = now
         return result
 
+    def _warn_once(self, key: tuple, msg: str, *args) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            logger.warning(msg, *args)
+
     def get_real_time_data(self, symbol: str) -> Optional[Dict[str, Any]]:
         data = self._cached_request("realtime_quote", cache_ttl=3.0, ts_code=symbol)
-        if not data or "data" not in data:
-            logger.warning("实时行情数据为空: %s", symbol)
+        if not data or data.get("code", 0) != 0 or not data.get("data"):
+            self._warn_once(("realtime_quote", symbol),
+                            "实时行情不可用: %s, msg: %s", symbol,
+                            (data or {}).get("msg", "empty response"))
             return None
         try:
             item = data["data"]["items"][0]
@@ -188,15 +199,13 @@ class TushareAPI(MarketDataAPI):
         freq_map = {"1m": "1MIN", "5m": "5MIN", "15m": "15MIN", "30m": "30MIN", "1d": "D"}
         freq = freq_map.get(timeframe, "15MIN")
         json_rsp = self._request("pro_bar", ts_code=symbol, freq=freq)
-        if not json_rsp or "data" not in json_rsp:
-            logger.warning("获取历史数据失败: %s, timeframe: %s", symbol, timeframe)
+        if not json_rsp or json_rsp.get("code", 0) != 0 or not json_rsp.get("data"):
+            self._warn_once(("pro_bar", symbol, timeframe),
+                            "获取历史数据失败: %s(%s), msg: %s",
+                            symbol, timeframe, (json_rsp or {}).get("msg", "empty response"))
             return pd.DataFrame()
         try:
-            data = json_rsp["data"]
-            if data is None:
-                logger.warning("解析历史数据失败: %s, msg: %s", symbol, json_rsp.get("msg", "unknown"))
-                return pd.DataFrame()
-            items = data["items"]
+            items = json_rsp["data"]["items"]
         except (KeyError, TypeError) as e:
             logger.error("解析历史数据失败: %s, error: %s", symbol, e)
             return pd.DataFrame()
@@ -210,6 +219,117 @@ class TushareAPI(MarketDataAPI):
         }
         if df.shape[1] >= 6:
             df = df.rename(columns=col_map)
+        return df
+
+
+# ------------------ 新浪行情实现（免 token） ------------------
+class SinaAPI(MarketDataAPI):
+    """新浪财经公开行情接口，无需注册与 token，作为 Tushare 的回退数据源"""
+
+    QUOTE_URL = "https://hq.sinajs.cn/list="
+    KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+    FREQ_MAP = {"5m": "5", "15m": "15", "30m": "30", "60m": "60", "1d": "240"}
+    QUOTE_TTL = 3.0
+    KLINE_TTL = 15.0
+    FAIL_COOLDOWN = 60.0
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+            "Referer": "https://finance.sina.com.cn/",
+        })
+        self._quote_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._kline_cache: Dict[Tuple[str, str], Tuple[float, pd.DataFrame]] = {}
+        self._fail_until = 0.0
+        self._failed = False
+
+    @staticmethod
+    def _code(symbol: str) -> str:
+        code, _, market = symbol.partition(".")
+        prefix = "sh" if market.upper() in ("SH", "SSE") else "sz"
+        return f"{prefix}{code}"
+
+    def _get(self, url: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0):
+        """带重试与冷却的 GET，避免高频轮询被限频后持续刷错误日志"""
+        if time.time() < self._fail_until:
+            return None
+        for attempt in (0, 1):
+            try:
+                rsp = self.session.get(url, params=params, timeout=timeout)
+                rsp.raise_for_status()
+                self._fail_until = 0.0
+                return rsp
+            except requests.RequestException as e:
+                if attempt == 0:
+                    time.sleep(0.3)
+                    continue
+                self._fail_until = time.time() + self.FAIL_COOLDOWN
+                if not self._failed:
+                    self._failed = True
+                    logger.warning("新浪行情不可用，暂停 %.0fs: %s", self.FAIL_COOLDOWN, e)
+        return None
+
+    def get_real_time_data(self, symbol: str) -> Optional[Dict[str, Any]]:
+        cached = self._quote_cache.get(symbol)
+        if cached is not None and time.time() - cached[0] < self.QUOTE_TTL:
+            return dict(cached[1])
+        rsp = self._get(self.QUOTE_URL + self._code(symbol), timeout=5)
+        if rsp is None:
+            return None
+        rsp.encoding = "gbk"
+        body = rsp.text.split('="', 1)[-1].rsplit('"', 1)[0]
+        parts = body.split(",")
+        if len(parts) < 32:
+            return None
+        try:
+            quote = {
+                "symbol": symbol,
+                "price": float(parts[3]),
+                "volume": int(float(parts[8]) / 100),     # 股 -> 手，与 Tushare 口径一致
+            }
+        except ValueError:
+            return None
+        if quote["price"] <= 0:
+            return None
+        self._quote_cache[symbol] = (time.time(), quote)
+        return dict(quote)
+
+    def get_historical_data(self, symbol: str, timeframe: str) -> pd.DataFrame:
+        key = (symbol, timeframe)
+        cached = self._kline_cache.get(key)
+        if cached is not None and time.time() - cached[0] < self.KLINE_TTL:
+            return cached[1].copy()
+        params = {
+            "symbol": self._code(symbol),
+            "scale": self.FREQ_MAP.get(timeframe, "15"),
+            "ma": "no",
+            "datalen": "320",
+        }
+        rsp = self._get(self.KLINE_URL, params, timeout=10)
+        if rsp is None:
+            return pd.DataFrame()
+        try:
+            items = rsp.json()
+        except ValueError:
+            return pd.DataFrame()
+        rows = []
+        for item in items or []:
+            try:
+                rows.append({
+                    "trade_date": item["day"],
+                    "open": float(item["open"]),
+                    "close": float(item["close"]),
+                    "high": float(item["high"]),
+                    "low": float(item["low"]),
+                    "vol": float(item["volume"]) / 100,   # 股 -> 手
+                    "amount": float(item.get("amount") or 0.0),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            self._kline_cache[key] = (time.time(), df)
         return df
 
 
@@ -243,29 +363,196 @@ class TradeAPI(ABC):
         ...
 
 
+# ------------------ 券商仿真盘交易接口实现 ------------------
+class SimulatedTradeAPI(TradeAPI):
+    """券商仿真盘（本地撮合实现）
+
+    以接近实盘的 A股规则（T+1、涨跌停、整手、佣金/印花税）跑通策略全链路，
+    全部参数从 config 读取（见 strategy.yaml 的 account 段）。
+    """
+
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.initial_cash = float(config.get("initial_cash", 1_000_000.0))
+        self.cash = self.initial_cash
+        self.commission_rate = float(config.get("commission_rate", 0.0003))
+        self.stamp_duty_rate = float(config.get("stamp_duty_rate", 0.001))
+        self.min_lot = int(config.get("min_lot", 100))
+        self.t_plus_1 = bool(config.get("t_plus_1", True))
+        self.price_limit_pct = float(config.get("price_limit_pct", 0.10))
+
+        fields = config.get("account_fields", {}) or {}
+        self._f_total = fields.get("total_assets", "total_assets")
+        self._f_cash = fields.get("available_cash", "available_cash")
+        self._f_qty = fields.get("position_qty", "quantity")
+        self._f_value = fields.get("position_value", "value")
+
+        self.positions: Dict[str, Dict[str, Any]] = {}
+        self._pending_orders: Dict[str, Dict[str, Any]] = {}
+        self._orders: Dict[str, Dict[str, Any]] = {}
+        self._last_price: Dict[str, float] = {}
+        self._trade_day = datetime.now().date()
+        self._order_seq = 0  # 保证同毫秒内订单号唯一
+        self.connected = False
+
+    def connect(self) -> bool:
+        """仿真盘无需外部鉴权，初始化本地账户即可"""
+        if self.cash <= 0:
+            self.cash = self.initial_cash
+        self.connected = True
+        logger.info(
+            "仿真盘连接成功(本地撮合) 初始资金=%.2f 佣金=%.4f 印花税=%.4f T+1=%s",
+            self.cash, self.commission_rate, self.stamp_duty_rate, self.t_plus_1,
+        )
+        return True
+
+    def _roll_day(self) -> None:
+        """跨交易日时清除 T+1 冻结标记"""
+        today = datetime.now().date()
+        if today != self._trade_day:
+            for pos in self.positions.values():
+                pos["today_bought"] = 0
+            self._trade_day = today
+
+    def place_order(self, symbol: str, price: float, qty: int, direction: str) -> Optional[str]:
+        if not self.connected:
+            logger.error("仿真盘未连接，无法下单")
+            return None
+        self._roll_day()
+
+        if qty <= 0 or price <= 0:
+            logger.warning("非法订单参数: %s %s@%.2f x%d", direction, symbol, price, qty)
+            return None
+        # 整手校验
+        if qty % self.min_lot != 0:
+            qty = (qty // self.min_lot) * self.min_lot
+            if qty == 0:
+                logger.warning("%s 下单数量不足一手(%d股)", symbol, qty)
+                return None
+
+        self._order_seq += 1
+        order_id = f"SIM_{int(time.time() * 1000)}_{self._order_seq}"
+        amount = price * qty
+        pos = self.positions.setdefault(symbol, {
+            self._f_qty: 0, self._f_value: 0.0, "today_bought": 0, "avg_cost": 0.0,
+        })
+
+        if direction == "buy":
+            # 涨跌停校验(涨停不可买)
+            ref = self._last_price.get(symbol, price)
+            if ref and price >= ref * (1 + self.price_limit_pct) - 1e-6:
+                logger.warning("%s 涨停价无法买入 @%.2f", symbol, price)
+                return None
+            cost = amount * (1 + self.commission_rate)
+            if cost > self.cash:
+                logger.warning("资金不足: 需%.2f 可用%.2f", cost, self.cash)
+                return None
+            old_qty = pos[self._f_qty]
+            old_value = pos[self._f_value]
+            pos[self._f_qty] = old_qty + qty
+            pos[self._f_value] = old_value + amount
+            pos["avg_cost"] = (old_value + amount) / pos[self._f_qty]
+            pos["today_bought"] = pos.get("today_bought", 0) + qty
+            self.cash -= cost
+        elif direction == "sell":
+            sellable = pos[self._f_qty] - (pos.get("today_bought", 0) if self.t_plus_1 else 0)
+            if sellable < qty:
+                logger.warning("%s 可卖不足: 持仓%d 今日买入%d 请求卖出%d",
+                               symbol, pos[self._f_qty], pos.get("today_bought", 0), qty)
+                return None
+            ref = self._last_price.get(symbol, price)
+            if ref and price <= ref * (1 - self.price_limit_pct) + 1e-6:
+                logger.warning("%s 跌停价无法卖出 @%.2f", symbol, price)
+                return None
+            proceeds = amount * (1 - self.commission_rate - self.stamp_duty_rate)
+            pos[self._f_qty] -= qty
+            pos[self._f_value] = pos[self._f_qty] * price
+            self.cash += proceeds
+        else:
+            logger.error("未知方向: %s", direction)
+            return None
+
+        if pos[self._f_qty] <= 0:
+            self.positions.pop(symbol, None)
+
+        self._orders[order_id] = {
+            "order_id": order_id, "symbol": symbol, "direction": direction,
+            "price": price, "qty": qty, "status": "filled",
+        }
+        self._last_price[symbol] = price
+        logger.info("仿真盘成交: %s %s %s@%.2f x%d (可用资金=%.2f)",
+                    order_id, direction, symbol, price, qty, self.cash)
+        return order_id
+
+    def cancel_order(self, order_id: str) -> bool:
+        """仿真盘即时成交，未成交单才可撤"""
+        order = self._orders.get(order_id)
+        if order and order.get("status") == "pending":
+            order["status"] = "cancelled"
+            return True
+        self._pending_orders.pop(order_id, None)
+        return False
+
+    def get_positions(self) -> Dict[str, Dict[str, Any]]:
+        return self.positions
+
+    def get_account_info(self) -> Dict[str, Any]:
+        total = self.cash + sum(p.get(self._f_value, 0.0) for p in self.positions.values())
+        return {
+            self._f_total: total,
+            self._f_cash: self.cash,
+            "broker": "simulated",
+            "simulation": True,
+        }
+
+
 # ------------------ CTP 交易接口实现 ------------------
 class CTPTradeAPI(TradeAPI):
     """CTP期货/股票交易接口 (SimNow 仿真环境)"""
 
     def __init__(self, config: Dict[str, Any]):
         self.config = config
+        # WebSocket 网关地址：支持配置 ws:// 前缀，若给的是 tcp:// 则自动转换
+        raw_server = self.config.get(
+            "trade_server", "tcp://180.168.146.187:10130"
+        )
+        self.ws_url = self._to_ws_url(raw_server)
+        self.timeout = float(self.config.get("connect_timeout", 10))
         self.ws: Optional[websocket.WebSocketApp] = None
         self.connected = False
+        self._login_event = Event()
+        self._login_success = False
+        self._account: Dict[str, Any] = {}
         self._pending_orders: Dict[str, Dict] = {}
         self._positions: Dict[str, Dict[str, Any]] = {}
 
+    @staticmethod
+    def _to_ws_url(server: str) -> str:
+        """CTP 前置是 tcp://，若通过 WebSocket 网关转发则转成 ws://"""
+        if server.startswith("tcp://"):
+            return "ws://" + server[len("tcp://"):]
+        return server
+
     def connect(self) -> bool:
+        """建立 WebSocket 连接并等待登录响应，避免无条件判定成功"""
+        login_ack = {"action": "login_response"}
+
         def on_message(ws, message):
             try:
                 msg = json.loads(message)
                 logger.debug("CTP message: %s", msg)
                 self._handle_response(msg)
+                # 收到登录回执后置事件
+                if msg.get("action") == login_ack["action"]:
+                    self._login_success = bool(msg.get("success", False))
+                    self._login_event.set()
             except json.JSONDecodeError:
                 logger.warning("无法解析CTP响应: %s", message[:200])
 
         def on_error(ws, error):
             logger.error("CTP WebSocket错误: %s", error)
             self.connected = False
+            self._login_event.set()
 
         def on_close(ws, close_status_code, close_msg):
             logger.warning("CTP WebSocket断开: %s", close_msg)
@@ -273,26 +560,39 @@ class CTPTradeAPI(TradeAPI):
 
         try:
             self.ws = websocket.WebSocketApp(
-                self.config.get("trade_server", "tcp://180.168.146.187:10130"),
+                self.ws_url,
                 on_message=on_message,
                 on_error=on_error,
                 on_close=on_close,
             )
             Thread(target=self.ws.run_forever, daemon=True).start()
-            time.sleep(2)
-            # 发送登录认证
+            # 等待底层 WS 建立
+            deadline = time.time() + self.timeout
+            while not getattr(self.ws, "sock", None) and time.time() < deadline:
+                time.sleep(0.05)
+            if not getattr(self.ws, "sock", None):
+                logger.error("CTP WebSocket 连接超时: %s", self.ws_url)
+                return False
+
             auth_msg = {
                 "action": "login",
                 "user_id": self.config.get("user_id", ""),
                 "password": self.config.get("password", ""),
                 "app_id": self.config.get("app_id", ""),
                 "auth_code": self.config.get("auth_code", ""),
+                "broker_id": self.config.get("broker_id", "9999"),
             }
             self.ws.send(json.dumps(auth_msg))
-            time.sleep(1)
-            self.connected = True
-            logger.info("CTP 连接成功")
-            return True
+            # 等待登录回执
+            if self._login_event.wait(timeout=self.timeout):
+                if self._login_success:
+                    self.connected = True
+                    logger.info("CTP 登录成功: %s", self.ws_url)
+                    return True
+                logger.error("CTP 登录被拒绝，请检查账号/授权码配置")
+                return False
+            logger.error("CTP 登录响应超时(%ss)", self.timeout)
+            return False
         except Exception as e:
             logger.error("CTP 连接失败: %s", e)
             return False
@@ -304,8 +604,12 @@ class CTPTradeAPI(TradeAPI):
             order_id = msg.get("order_id", "")
             status = msg.get("status", "")
             logger.info("订单 %s 状态: %s", order_id, status)
+            if order_id in self._pending_orders and status in ("filled", "rejected", "cancelled"):
+                self._pending_orders.pop(order_id, None)
         elif action == "position_update":
             self._positions = msg.get("positions", {})
+        elif action == "account_update":
+            self._account = msg.get("account", {})
 
     def place_order(self, symbol: str, price: float, qty: int, direction: str) -> Optional[str]:
         if not self.ws or not self.connected:
@@ -350,11 +654,13 @@ class CTPTradeAPI(TradeAPI):
         return self._positions
 
     def get_account_info(self) -> Dict[str, Any]:
-        return {
+        info = {
             "broker": "ctp",
             "connected": self.connected,
             "pending_orders": len(self._pending_orders),
         }
+        info.update(self._account)
+        return info
 
 
 # ==================== 多周期分析引擎 ====================
@@ -634,22 +940,27 @@ class EnhancedDualMAStrategy:
 
     def init_components(self) -> None:
         """初始化各子模块"""
-        # 行情接口
+        # 行情接口：auto 优先 Tushare，token 缺失/占位时回退免 token 的新浪
         market_cfg = self.config["market"]
-        if market_cfg["data_source"] == "tushare":
-            self.data_api = TushareAPI(market_cfg["tushare_token"])
+        source = str(market_cfg.get("data_source", "auto")).lower()
+        token = (os.environ.get("TUSHARE_TOKEN") or str(market_cfg.get("tushare_token") or "")).strip()
+        token_ok = bool(token) and token.lower() not in {"your_token", "none", "null"}
+        if source not in ("auto", "tushare", "sina"):
+            raise ValueError(f"不支持的数据源: {market_cfg.get('data_source')}")
+        if source == "sina" or not token_ok:
+            if source == "tushare":
+                logger.warning("Tushare token 无效或为空，改用新浪行情"
+                               "（也可设置环境变量 TUSHARE_TOKEN）")
+            elif source == "auto":
+                logger.info("未配置 Tushare token，使用新浪行情（免 token）")
+            self.data_api = SinaAPI()
         else:
-            raise ValueError(f"不支持的数据源: {market_cfg['data_source']}")
+            self.data_api = TushareAPI(token)
 
-        # 交易接口
+        # 交易接口：broker 决定接入哪种仿真/实盘账户
+        # 支持内置类型、通用 rest、以及 account.brokers 下的任意券商预设
         account_cfg = self.config["account"]
-        broker = account_cfg.get("broker", "ctp")
-        if broker == "ctp":
-            self.trade_api: TradeAPI = CTPTradeAPI(account_cfg)
-        elif broker == "htsc":
-            self.trade_api = HTSCAPI(account_cfg)
-        else:
-            raise ValueError(f"不支持的券商: {broker}")
+        self.trade_api: TradeAPI = self._create_trade_api(account_cfg)
 
         # 分析引擎 (每个标的独立)
         strategy_cfg = self.config["strategy"]
@@ -661,14 +972,57 @@ class EnhancedDualMAStrategy:
         # 风控模块
         self.risk_mgr = RiskManager(self.config["risk"])
 
-        # 账户
-        self.account = Account(total_assets=1_000_000.0)
+        # 账户：初始资金来自配置，后续由 trade_api 实际数据同步
+        self.account = Account(
+            total_assets=float(account_cfg.get("initial_cash", 1_000_000.0))
+        )
+        self._account_fields = account_cfg.get("account_fields", {}) or {}
 
         # 预测模块 (可选)
         self.predictor: Optional[Predictor] = None
 
         # 衍生品引擎 (可选)
         self.derivatives: Optional[DerivativesEngine] = None
+
+    @staticmethod
+    def _create_trade_api(account_cfg: Dict[str, Any]) -> TradeAPI:
+        """交易网关工厂：券商无关，新增券商只需加配置无需改代码
+
+        分派规则：
+            simulated           -> 本地撮合仿真盘
+            ctp                 -> SimNow CTP 仿真
+            qmt                 -> QMT/miniQMT（xtquant 本地 API）
+            rest                -> 通用 REST 网关（读 account.rest）
+            <任意券商名>         -> 读 account.brokers.<名字> 预设，走 REST 网关
+        """
+        broker = str(account_cfg.get("broker", "simulated")).lower()
+        if broker == "simulated":
+            return SimulatedTradeAPI(account_cfg)
+        if broker == "ctp":
+            return CTPTradeAPI(account_cfg)
+        if broker == "qmt":
+            return QMTTradeAPI(account_cfg)
+
+        # rest 或券商别名：合并 rest 基础配置 + 券商预设
+        rest_cfg = dict(account_cfg.get("rest", {}) or {})
+        brokers = account_cfg.get("brokers", {}) or {}
+        if broker in brokers:
+            preset = brokers[broker] or {}
+            # 券商预设覆盖通用 rest（深层字段逐层合并）
+            for key, val in preset.items():
+                if isinstance(val, dict) and isinstance(rest_cfg.get(key), dict):
+                    rest_cfg[key] = {**rest_cfg[key], **val}
+                else:
+                    rest_cfg[key] = val
+        elif broker != "rest":
+            # 未预设的券商名：直接用通用 rest 配置，broker 名作为标识
+            logger.warning(
+                "券商 '%s' 未在 account.brokers 中预设，使用通用 rest 配置", broker
+            )
+
+        merged = dict(account_cfg)
+        merged["rest"] = rest_cfg
+        return BrokerRESTAPI(merged)
 
     def run_strategy(self) -> None:
         """主策略循环"""
@@ -679,6 +1033,9 @@ class EnhancedDualMAStrategy:
             try:
                 self._loop_count += 1
                 loop_start = time.time()
+
+                # 0. 同步券商仿真账户的资金与持仓，作为本轮风控/仓位依据
+                self._sync_account()
 
                 # 1. 更新行情数据
                 for sym in self.config["strategy"]["symbols"]:
@@ -695,10 +1052,6 @@ class EnhancedDualMAStrategy:
 
                 # 5. 更新监控界面
                 self.update_gui()
-
-                # 6. 每 N 次循环同步持仓
-                if self._loop_count % 12 == 0:
-                    self._sync_positions()
 
                 # 动态调整 sleep 时间
                 elapsed = time.time() - loop_start
@@ -720,17 +1073,39 @@ class EnhancedDualMAStrategy:
                 logger.warning("风控拒绝: %s %s → %s", order.symbol, order.direction, reason)
         return valid_orders
 
-    def _sync_positions(self) -> None:
-        """同步券商实际持仓"""
+    def _sync_account(self) -> None:
+        """同步券商/仿真账户的真实资金与持仓到 self.account
+
+        风控与仓位计算都读取 self.account，不同步则资金/持仓校验形同虚设。
+        """
+        f = self._account_fields
+        k_total = f.get("total_assets", "total_assets")
+        k_cash = f.get("available_cash", "available_cash")
         try:
-            broker_positions = self.trade_api.get_positions()
+            info = self.trade_api.get_account_info() or {}
+            if k_total in info:
+                self.account.total_assets = float(info[k_total])
+            # 用券商可用资金重算 daily_pnl 之外的现金口径
+            cash = info.get(k_cash)
+            if cash is not None:
+                self.account.cash = float(cash)
+
+            broker_positions = self.trade_api.get_positions() or {}
             for sym, pos in broker_positions.items():
                 if sym in self.account.positions:
                     self.account.positions[sym].update(pos)
                 else:
-                    self.account.positions[sym] = pos
+                    self.account.positions[sym] = dict(pos)
+            # 清理已清仓标的
+            for sym in list(self.account.positions):
+                if sym not in broker_positions:
+                    self.account.positions.pop(sym, None)
         except Exception as e:
-            logger.warning("持仓同步失败: %s", e)
+            logger.warning("账户同步失败: %s", e)
+
+    def _sync_positions(self) -> None:
+        """兼容旧调用：仅同步持仓"""
+        self._sync_account()
 
     def generate_signals(self) -> List[Order]:
         """生成交易信号
@@ -774,11 +1149,15 @@ class EnhancedDualMAStrategy:
                     trend_score=trend_score,
                 ))
             elif bearish and trend_score < -0.3:
-                orders.append(Order(
-                    symbol=sym, direction="sell", price=price,
-                    qty=self.calculate_position_size(sym, price),
-                    trend_score=trend_score,
-                ))
+                # 卖出数量取实际持仓，而非风险预算；无持仓则不下卖单
+                qty_field = self._account_fields.get("position_qty", "quantity")
+                held = int(self.account.positions.get(sym, {}).get(qty_field, 0) or 0)
+                if held > 0:
+                    orders.append(Order(
+                        symbol=sym, direction="sell", price=price,
+                        qty=held,  # 仿真盘内部会按 T+1 截断当日买入部分
+                        trend_score=trend_score,
+                    ))
             else:
                 logger.debug(
                     "%s: 无信号 (trend_score=%.2f, bullish=%s, bearish=%s)",
@@ -969,7 +1348,7 @@ class BacktestEngine:
 
     使用示例:
         engine = BacktestEngine()
-        engine.load_data("600519.SH", df)
+        engine.load_data("601398.SH", df)
         result = engine.run()
         engine.plot()
     """
@@ -1053,102 +1432,378 @@ class BacktestEngine:
 
 
 # ==================== 华泰证券接口 ====================
-class HTSCAPI(TradeAPI):
-    """华泰证券交易接口 (REST API 模式)
+class BrokerRESTAPI(TradeAPI):
+    """通用券商 REST 网关（券商无关）
 
-    支持华泰 MATIC 协议，通过 HTTPS 进行交易。
-    需要先在华泰官网申请 API Key。
+    任何券商提供 HTTP 交易接口即可通过 YAML 配置端点/方法/字段映射接入，
+    无需改代码；字段映射支持 a.b 嵌套路径。完整配置项见 strategy.yaml
+    的 account.rest / account.brokers 段。
+    """
+
+    # 默认端点：兼容原华泰 MATIC 风格，各券商可整体覆盖
+    DEFAULT_ENDPOINTS: Dict[str, str] = {
+        "login": "/auth/login",
+        "place_order": "/order/place",
+        "cancel_order": "/order/cancel",
+        "positions": "/account/positions",
+        "account_info": "/account/info",
+    }
+    DEFAULT_METHODS: Dict[str, str] = {
+        "login": "POST", "place_order": "POST", "cancel_order": "POST",
+        "positions": "GET", "account_info": "GET",
+    }
+
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        # 支持 brokers.<name> 预设合并到 rest：由调用方传入已合并的配置
+        rest = config.get("rest", {}) or {}
+        self.rest = rest
+        self.base_url = rest.get("base_url", config.get("trade_server", "https://api.broker.com")).rstrip("/")
+        self.timeout = float(rest.get("timeout", config.get("timeout", 10)))
+        self.endpoints = {**self.DEFAULT_ENDPOINTS, **(rest.get("endpoints", {}) or {})}
+        self.methods = {**self.DEFAULT_METHODS, **(rest.get("methods", {}) or {})}
+        self.headers = dict(rest.get("headers", {}) or {})
+        self.auth = rest.get("auth", {}) or {}
+        self.field_map = rest.get("fields", {}) or {}
+        self.response_map = rest.get("response", {}) or {}
+        self.pos_map = rest.get("positions", {}) or {}
+        self.acc_map = rest.get("account", {}) or {}
+
+        self.session = requests.Session()
+        static_headers = {"Content-Type": "application/json", **self.headers}
+        self.session.headers.update(static_headers)
+        self._token: Optional[str] = None
+        self.connected = False
+        self._account_fields = config.get("account_fields", {}) or {}
+        self.broker_name = config.get("broker", "rest")
+
+    @staticmethod
+    def _dig(data: Any, path: str, default: Any = None) -> Any:
+        """按 a.b.c 路径取值，兼容嵌套响应结构"""
+        if not path:
+            return data
+        cur = data
+        for key in path.split("."):
+            if not isinstance(cur, dict) or key not in cur:
+                return default
+            cur = cur[key]
+        return cur
+
+    def _url(self, key: str) -> str:
+        return f"{self.base_url}{self.endpoints.get(key, '')}"
+
+    def _request(self, key: str, *, json_body: Optional[Dict] = None,
+                 params: Optional[Dict] = None) -> Optional[Dict]:
+        """统一发送请求并返回 JSON，带 token 头"""
+        method = str(self.methods.get(key, "POST")).upper()
+        try:
+            if method == "GET":
+                resp = self.session.get(self._url(key), params=params, timeout=self.timeout)
+            else:
+                resp = self.session.post(self._url(key), json=json_body or {}, timeout=self.timeout)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.error("[%s] %s 请求失败: %s", self.broker_name, key, e)
+            return None
+
+    def connect(self) -> bool:
+        """登录并按配置的 token_path 提取 token"""
+        body = self._render_auth_body()
+        data = self._request("login", json_body=body)
+        if data is None:
+            return False
+        code_path = self.response_map.get("success_code", "code")
+        ok_code = self.auth.get("success_code", 0)
+        if self._dig(data, code_path) != ok_code:
+            logger.error("[%s] 登录失败: %s", self.broker_name, data)
+            return False
+        token_path = self.auth.get("token_path", "token")
+        self._token = self._dig(data, token_path, "")
+        if self._token:
+            header = self.auth.get("token_header", "Authorization")
+            prefix = self.auth.get("token_prefix", "Bearer ")
+            self.session.headers[header] = f"{prefix}{self._token}".strip()
+        self.connected = True
+        logger.info("[%s] 登录成功", self.broker_name)
+        return True
+
+    def _render_auth_body(self) -> Dict[str, Any]:
+        """渲染登录请求体，支持 {user_id}/{password}/{app_id} 占位符"""
+        body = self.auth.get("body", {}) or {}
+        ctx = {
+            "user_id": self.config.get("user_id", ""),
+            "password": self.config.get("password", ""),
+            "app_id": self.config.get("app_id", ""),
+            "auth_code": self.config.get("auth_code", ""),
+        }
+        rendered: Dict[str, Any] = {}
+        for k, v in body.items():
+            if isinstance(v, str):
+                for name, val in ctx.items():
+                    v = v.replace("{" + name + "}", str(val))
+                rendered[k] = v
+            else:
+                rendered[k] = v
+        # 未配置 body 时给出默认结构
+        return rendered or {"user_id": ctx["user_id"], "password": ctx["password"]}
+
+    def place_order(self, symbol: str, price: float, qty: int, direction: str) -> Optional[str]:
+        if not self.connected:
+            logger.error("[%s] 未连接，无法下单", self.broker_name)
+            return None
+        side_values = self.field_map.get("side_values", {"buy": "B", "sell": "S"})
+        body = {
+            self.field_map.get("symbol", "symbol"): symbol,
+            self.field_map.get("price", "price"): price,
+            self.field_map.get("quantity", "quantity"): qty,
+            self.field_map.get("side", "side"): side_values.get(direction, direction),
+            self.field_map.get("order_type", "order_type"):
+                self.field_map.get("order_type_value", "LIMIT"),
+        }
+        data = self._request("place_order", json_body=body)
+        if data is None:
+            return None
+        code = self._dig(data, self.response_map.get("success_code", "code"))
+        if code not in (None, 0, "0", "success"):
+            logger.error("[%s] 下单被拒: %s", self.broker_name, data)
+            return None
+        oid_path = self.response_map.get("order_id", "order_id")
+        # order_id 可能在 data 下，也可能在根层
+        order_id = self._dig(data, oid_path)
+        if order_id is None:
+            order_id = self._dig(data, f"{self.response_map.get('data', 'data')}.{oid_path}")
+        logger.info("[%s] 下单: %s %s %s@%.2f x%d", self.broker_name, order_id, direction, symbol, price, qty)
+        return str(order_id) if order_id else None
+
+    def cancel_order(self, order_id: str) -> bool:
+        data = self._request("cancel_order", json_body={"order_id": order_id})
+        if data is None:
+            return False
+        code = self._dig(data, self.response_map.get("success_code", "code"))
+        return code in (0, "0", "success")
+
+    def get_positions(self) -> Dict[str, Dict[str, Any]]:
+        data = self._request("positions")
+        if data is None:
+            return {}
+        payload = self._dig(data, self.response_map.get("data", "data"), data)
+        if not isinstance(payload, (list, dict)):
+            return {}
+        # 源字段名（券商返回）与输出键名（本地标准名）分开处理
+        src_sym = self.pos_map.get("symbol", "symbol")
+        src_qty = self.pos_map.get("quantity", "quantity")
+        src_val = self.pos_map.get("value", "value")
+        out_qty = self._account_fields.get("position_qty", "quantity")
+        out_val = self._account_fields.get("position_value", "value")
+        result: Dict[str, Dict[str, Any]] = {}
+        items = payload.values() if isinstance(payload, dict) else payload
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sym = item.get(src_sym)
+            if not sym:
+                continue
+            result[sym] = {
+                out_qty: item.get(src_qty, 0),
+                out_val: item.get(src_val, 0.0),
+            }
+        return result
+
+    def get_account_info(self) -> Dict[str, Any]:
+        data = self._request("account_info")
+        if data is None:
+            return {}
+        payload = self._dig(data, self.response_map.get("data", "data"), data)
+        if not isinstance(payload, dict):
+            return {}
+        k_total = self.acc_map.get("total_assets", "total_assets")
+        k_cash = self.acc_map.get("available_cash", "available_cash")
+        # 输出键名与 account_fields 保持一致，供 _sync_account 直接读取
+        out_total = self._account_fields.get("total_assets", "total_assets")
+        out_cash = self._account_fields.get("available_cash", "available_cash")
+        info = {
+            out_total: payload.get(k_total, 0.0),
+            out_cash: payload.get(k_cash, 0.0),
+            "broker": self.broker_name,
+            "simulation": bool(self.config.get("simulation", True)),
+        }
+        return info
+
+
+class HTSCAPI(BrokerRESTAPI):
+    """华泰证券接口（向后兼容）
+
+    等价于使用华泰预设的 BrokerRESTAPI，新配置推荐直接用 broker: htsc。
+    """
+
+    def __init__(self, config: Dict[str, Any]):
+        super().__init__(config)
+
+
+class QMTTradeAPI(TradeAPI):
+    """QMT / miniQMT 交易接口（xtquant 本地 API，A股仿真/实盘通用）
+
+    xtquant 为可选依赖：未安装时 connect() 返回 False，不影响模块加载。
+    参数见 strategy.yaml 的 account.qmt 段。
     """
 
     def __init__(self, config: Dict[str, Any]):
         self.config = config
-        self.base_url = config.get("trade_server", "https://api.htsc.com")
-        self.api_key = config.get("app_id", "")
-        self.secret = config.get("auth_code", "")
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Content-Type": "application/json",
-            "X-API-Key": self.api_key,
-        })
-        self._token: Optional[str] = None
+        q = config.get("qmt", {}) or {}
+        self.userdata_path = q.get("userdata_path", "")
+        self.session_id = int(q.get("session_id", 0))
+        self.account_id = str(q.get("account_id", ""))
+        self.account_type = q.get("account_type", "STOCK")
+        self.price_type_name = q.get("price_type", "FIX_PRICE")
+        self.strategy_name = q.get("strategy_name", "dual_ma")
+        self._account_fields = config.get("account_fields", {}) or {}
+        self.broker_name = "qmt"
+
+        self.xtconstant = None
+        self.trader = None
+        self.account = None
         self.connected = False
 
-    def connect(self) -> bool:
-        """登录获取 token"""
+    def _load_xtquant(self) -> bool:
+        """延迟导入 xtquant，避免未安装时影响模块加载"""
+        if self.trader is not None:
+            return True
         try:
-            resp = self.session.post(
-                f"{self.base_url}/auth/login",
-                json={
-                    "user_id": self.config.get("user_id", ""),
-                    "password": self.config.get("password", ""),
-                },
-                timeout=10,
+            from xtquant import xtconstant
+            from xtquant.xttrader import XtQuantTrader
+            from xtquant.xttype import StockAccount
+            self._xtconstant_mod = xtconstant
+            self._XtQuantTrader = XtQuantTrader
+            self._StockAccount = StockAccount
+            self.xtconstant = xtconstant
+            return True
+        except ImportError as e:
+            logger.error(
+                "QMT 需要 xtquant：请先安装券商提供的 xtquant 包并启动 miniQMT 客户端 (%s)", e
             )
-            data = resp.json()
-            if data.get("code") == 0:
-                self._token = data.get("token", "")
-                self.session.headers["Authorization"] = f"Bearer {self._token}"
-                self.connected = True
-                logger.info("华泰证券 登录成功")
-                return True
-            else:
-                logger.error("华泰证券 登录失败: %s", data.get("msg", "unknown"))
-                return False
-        except Exception as e:
-            logger.error("华泰证券 连接失败: %s", e)
             return False
+
+    def connect(self) -> bool:
+        if not self._load_xtquant():
+            return False
+        try:
+            self.trader = self._XtQuantTrader(self.userdata_path, self.session_id)
+            self.trader.start()
+            rc = self.trader.connect()
+            if rc != 0:
+                logger.error("QMT 连接 miniQMT 失败，返回码=%s (请确认客户端已启动)", rc)
+                return False
+            self.account = self._StockAccount(self.account_id, self.account_type)
+            sub_rc = self.trader.subscribe(self.account)
+            if sub_rc != 0:
+                logger.error("QMT 账户订阅失败，返回码=%s", sub_rc)
+                return False
+            self.connected = True
+            logger.info(
+                "QMT 连接成功: account=%s type=%s session=%s",
+                self.account_id, self.account_type, self.session_id,
+            )
+            return True
+        except Exception as e:
+            logger.error("QMT 连接异常: %s", e)
+            return False
+
+    def _price_type(self) -> int:
+        """把配置的价格类型名解析为 xtconstant 常量"""
+        name = str(self.price_type_name).upper()
+        mapping = {
+            "FIX_PRICE": "FIX_PRICE",
+            "LATEST_PRICE": "LATEST_PRICE",
+            "MARKET_PRICE": "MARKET_PRICE",
+        }
+        attr = mapping.get(name, "FIX_PRICE")
+        return getattr(self.xtconstant, attr, getattr(self.xtconstant, "FIX_PRICE", 0))
 
     def place_order(self, symbol: str, price: float, qty: int, direction: str) -> Optional[str]:
         if not self.connected:
-            logger.error("华泰证券 未连接")
+            logger.error("QMT 未连接，无法下单")
+            return None
+        if qty <= 0:
             return None
         try:
-            resp = self.session.post(
-                f"{self.base_url}/order/place",
-                json={
-                    "symbol": symbol,
-                    "price": price,
-                    "quantity": qty,
-                    "side": "B" if direction == "buy" else "S",
-                    "order_type": "LIMIT",
-                },
-                timeout=10,
+            side = (self.xtconstant.STOCK_BUY if direction == "buy"
+                    else self.xtconstant.STOCK_SELL)
+            order_id = self.trader.order_stock(
+                self.account, symbol, side, int(qty), self._price_type(),
+                float(price), self.strategy_name, f"{direction}-dual_ma",
             )
-            data = resp.json()
-            order_id = data.get("order_id", "")
-            logger.info("华泰下单: %s %s %s@%.2f x%d", order_id, direction, symbol, price, qty)
-            return order_id
+            if order_id in (None, "", -1, 0):
+                logger.error("QMT 下单被拒: %s %s@%.2f x%d -> %s",
+                             direction, symbol, price, qty, order_id)
+                return None
+            logger.info("QMT 下单: %s %s %s@%.2f x%d", order_id, direction, symbol, price, qty)
+            return str(order_id)
         except Exception as e:
-            logger.error("华泰下单失败: %s", e)
+            logger.error("QMT 下单异常: %s %s: %s", direction, symbol, e)
             return None
 
     def cancel_order(self, order_id: str) -> bool:
+        if not self.connected:
+            return False
         try:
-            resp = self.session.post(
-                f"{self.base_url}/order/cancel",
-                json={"order_id": order_id},
-                timeout=10,
-            )
-            return resp.json().get("code") == 0
+            rc = self.trader.cancel_order_stock(self.account, order_id)
+            if rc == 0:
+                logger.info("QMT 撤单成功: %s", order_id)
+                return True
+            logger.warning("QMT 撤单返回码: %s (%s)", rc, order_id)
+            return False
         except Exception as e:
-            logger.error("华泰撤单失败: %s", e)
+            logger.error("QMT 撤单异常 %s: %s", order_id, e)
             return False
 
     def get_positions(self) -> Dict[str, Dict[str, Any]]:
-        try:
-            resp = self.session.get(f"{self.base_url}/account/positions", timeout=10)
-            return resp.json().get("data", {})
-        except Exception as e:
-            logger.error("华泰查询持仓失败: %s", e)
+        if not self.connected:
             return {}
+        try:
+            positions = self.trader.query_stock_positions(self.account)
+        except Exception as e:
+            logger.error("QMT 查询持仓异常: %s", e)
+            return {}
+        if not positions:  # xtquant 无数据返回 None
+            return {}
+        out_qty = self._account_fields.get("position_qty", "quantity")
+        out_val = self._account_fields.get("position_value", "value")
+        result: Dict[str, Dict[str, Any]] = {}
+        for pos in positions:
+            sym = getattr(pos, "stock_code", None)
+            if not sym:
+                continue
+            volume = int(getattr(pos, "volume", 0) or 0)
+            # QMT 持仓对象无市值字段，用 成本价×数量 估算 value
+            cost = float(getattr(pos, "open_price", 0.0) or 0.0)
+            result[sym] = {
+                out_qty: volume,
+                out_val: cost * volume,
+                "can_use_volume": int(getattr(pos, "can_use_volume", 0) or 0),
+            }
+        return result
 
     def get_account_info(self) -> Dict[str, Any]:
-        try:
-            resp = self.session.get(f"{self.base_url}/account/info", timeout=10)
-            return resp.json().get("data", {})
-        except Exception as e:
-            logger.error("华泰查询账户失败: %s", e)
+        if not self.connected:
             return {}
+        try:
+            asset = self.trader.query_stock_asset(self.account)
+        except Exception as e:
+            logger.error("QMT 查询资产异常: %s", e)
+            return {}
+        if asset is None:
+            return {}
+        total = float(getattr(asset, "total_asset", 0.0) or 0.0)
+        cash = float(getattr(asset, "cash", 0.0) or 0.0)
+        out_total = self._account_fields.get("total_assets", "total_assets")
+        out_cash = self._account_fields.get("available_cash", "available_cash")
+        return {
+            out_total: total,
+            out_cash: cash,
+            "broker": "qmt",
+            "simulation": bool(self.config.get("simulation", True)),
+        }
 
 
 # ==================== 异步数据更新器 ====================
