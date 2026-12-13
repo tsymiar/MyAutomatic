@@ -24,7 +24,7 @@
 
 #include "CommLogger.h"
 
-// 版本写进魔数第 3 字节，版本不同的端在魔数校验阶段就被拒。
+// 版本写进魔数第 3 字节，版本不同魔数校验阶段即被拒。
 static constexpr uint8_t PROTOCOL_VERSION = 1;
 static constexpr uint8_t kProtocolMagic[4] = { 'F', 'T', 0xF0 + PROTOCOL_VERSION, 0x00 };
 
@@ -41,11 +41,12 @@ struct FileHeader {
     uint32_t currentChunk;   // 当前分片索引
     uint64_t transSize;      // 已传输大小
     uint8_t  event;          // 事件码 FT_EVT_*（CMD_COMPLETE/CANCEL 时携带）
-    uint8_t  reserved[24];   // 保留（补齐到 64 字节）
+    uint32_t crc32;          // 分片数据 CRC32（网络字节序，0=无校验/旧版本对端）
+    uint8_t  reserved[20];   // 保留（补齐到 64 字节）
 };
 #pragma pack(pop)
 
-// 协议头必须 64 字节（字段 55 字节 + reserved 补齐）；改动字段会在此编译失败。
+// 协议头必须 64 字节（字段 44 字节 + reserved 补齐）；改动字段长度会编译失败。
 static_assert(sizeof(FileHeader) == 64, "FileHeader must be exactly 64 bytes");
 
 // FT_EVT_* 仅在 TransferBridge.h 定义（C/C++/Swift 共用），经 FileHeader.event 的 reserved[0] 传输，线上格式兼容。
@@ -93,6 +94,7 @@ struct ClientSession {
     std::atomic<bool> active;         // 会话是否活跃
     std::string currentFilePath;      // 本次实际落盘的完整路径（完成后回传给 UI）
     std::vector<char> chunkBuf;       // 分片接收缓冲，跨分片复用避免每片重新分配
+    std::vector<char> fileBuf;        // filebuf 大缓冲（256KB），必须存活于流的生命周期
 
     ClientSession() : sock(-1), clientPort(0), pendingFileSize(0), transSize(0), active(false) {}
 };

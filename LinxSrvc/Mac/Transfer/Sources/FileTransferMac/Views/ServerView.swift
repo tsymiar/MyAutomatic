@@ -6,7 +6,6 @@ struct ServerView: View {
     @EnvironmentObject var core: TransferCore
     @State private var portText = UserDefaults.standard.string(forKey: "defaultPort") ?? "8800"
     @State private var showSettings = false
-    @State private var progressBarHidden = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -91,6 +90,12 @@ struct ServerView: View {
                 Text(shortTransferStatus(core.status.server))
                     .font(.caption)
                     .foregroundColor(.secondary)
+                if core.transferSpeed > 0 {
+                    Text(formatSpeed(core.transferSpeed))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .help("Current transfer rate")
+                }
                 Spacer()
 
                 if core.isServerRunning {
@@ -124,9 +129,9 @@ struct ServerView: View {
             Divider()
 
             if core.isServerRunning {
-                if progressBarHidden {
+                if core.serverProgressBarHidden {
                     Button {
-                        progressBarHidden = false
+                        core.showServerProgressBar()
                     } label: {
                         Label("Show Progress", systemImage: "eye")
                             .font(.caption)
@@ -139,7 +144,7 @@ struct ServerView: View {
                     TransferProgressBar(status: core.status.server, progress: core.progress,
                                         transferred: core.transferredBytes, total: core.totalBytes,
                                         fileName: core.transferFileName)
-                        .onTapGesture(count: 2) { progressBarHidden = true }
+                        .onTapGesture(count: 2) { core.serverProgressBarHidden = true }
                         .help("Double-click to hide the progress bar")
                 }
 
@@ -228,6 +233,16 @@ struct ServerView: View {
         .onChange(of: core.defaultPort) { newValue in
             // Settings changes take effect immediately; never override a running server's port.
             if !core.isServerRunning { portText = newValue }
+        }
+        .onChange(of: core.progress) { newValue in
+            core.handleServerProgressChange(newValue)
+        }
+        .onAppear {
+            // Returning to this tab mid-transfer (the auto-hide never fired while
+            // the view was gone): make sure the bar is visible again.
+            if core.totalBytes > 0 && core.progress < 1.0 {
+                core.showServerProgressBar()
+            }
         }
     }
 }

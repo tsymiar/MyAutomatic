@@ -25,7 +25,7 @@ build_app() {
 
     echo "==> Building ${APP_NAME} ..."
     cd "${SCRIPT_DIR}"
-    swift build -c release
+    swift build -c release --disable-sandbox
 
     # Locate the release binary
     local BINARY
@@ -74,6 +74,10 @@ build_app() {
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>FileTransfer needs access to the local network to send and receive files with other devices on your LAN.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>FileTransfer uses the microphone to dictate chat messages you choose to send.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>FileTransfer converts your speech to text for chat messages.</string>
 </dict>
 </plist>
 PLIST

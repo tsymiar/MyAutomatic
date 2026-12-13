@@ -106,6 +106,8 @@ public:
     int sendText(const std::string& ip, int port, const std::string& text);
     /** Queue a base64 image to a peer (must already be compressed by the caller) */
     int sendImage(const std::string& ip, int port, const std::string& base64);
+    /** Queue a base64 AAC voice memo to a peer (same size cap as images) */
+    int sendAudio(const std::string& ip, int port, const std::string& base64);
 
 private:
     LanMessenger();

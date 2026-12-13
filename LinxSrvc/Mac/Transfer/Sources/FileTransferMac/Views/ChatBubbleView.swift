@@ -3,6 +3,10 @@ import AppKit
 
 // MARK: - Chat bubble rendering
 
+/// Fixed pseudo-random bar heights so the waveform looks organic but stable.
+private let voiceBarHeights: [CGFloat] = [5, 9, 12, 7, 10, 5, 8, 13, 6, 9, 11, 5, 8, 12, 7, 10]
+
+
 extension ChatView {
     @ViewBuilder
     func bubble(_ message: ChatMessage) -> some View {
@@ -23,7 +27,9 @@ extension ChatView {
                     .foregroundColor(.secondary)
                 }
 
-                if let data = message.imageData, let image = NSImage(data: data) {
+                if let audio = message.audioData {
+                    voiceBubble(message, audio: audio, sent: sent)
+                } else if let data = message.imageData, let image = NSImage(data: data) {
                     Image(nsImage: image)
                         .resizable()
                         .scaledToFit()
@@ -53,6 +59,53 @@ extension ChatView {
             .frame(maxWidth: 420, alignment: sent ? .trailing : .leading)
             if !sent { Spacer(minLength: 0) }
         }
+    }
+
+    /// Voice memo bubble: play/pause button, decorative waveform that fills as
+    /// playback progresses, and the memo duration.
+    func voiceBubble(_ message: ChatMessage, audio: Data, sent: Bool) -> some View {
+        let playing = core.voicePlayer.playingMessageID == message.id
+        let tint = sent ? Color.white : Color.accentColor
+        let seconds = Int(message.audioDuration.rounded())
+        return HStack(spacing: 9) {
+            Button { core.toggleVoiceMemoPlayback(message) } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(sent ? Color.white : .accentColor)
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(sent ? Color.white.opacity(0.22)
+                                                  : Color.accentColor.opacity(0.14)))
+            }
+            .buttonStyle(.plain)
+            .disabled(message.status == .sending || message.status == .failed)
+            .help(playing ? "Stop" : "Play voice message")
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 2.5) {
+                    ForEach(0..<16, id: \.self) { bar in
+                        Capsule()
+                            .fill(tint.opacity(playing
+                                && Double(bar) / 16.0 < core.voicePlayer.progress ? 1.0 : 0.5))
+                            .frame(width: 2.5, height: voiceBarHeight(bar))
+                    }
+                }
+                Text(String(format: "%d:%02d", seconds / 60, seconds % 60))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(sent ? Color.white.opacity(0.85) : .secondary)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background(BubbleShape(tailRight: sent)
+            .fill(sent ? Color.accentColor
+                  : Color(nsColor: .controlBackgroundColor)))
+        .overlay(BubbleShape(tailRight: sent)
+            .stroke(Color.primary.opacity(sent ? 0 : 0.08), lineWidth: 1))
+    }
+
+    /// Fixed pseudo-random bar heights so the waveform looks organic but stable.
+    private func voiceBarHeight(_ index: Int) -> CGFloat {
+        voiceBarHeights[index % voiceBarHeights.count]
     }
 
     /// 24pt initial avatar; hue is stable per peer name.
@@ -98,7 +151,7 @@ extension ChatView {
                     .font(.caption2)
                     .foregroundColor(.red)
                     .help("failed to deliver")
-                Button { core.retryMessage(message) } label: {
+                Button { core.retryFailedMsg(message) } label: {
                     Image(systemName: "arrow.clockwise.circle.fill")
                         .font(.caption)
                 }

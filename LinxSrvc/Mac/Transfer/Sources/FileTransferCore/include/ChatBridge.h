@@ -42,6 +42,11 @@ int ft_chat_send_text(const char* ip, uint16_t port, const char* text);
 /// The native side emits MSI|ip|id to bind the bubble, then delivery events by id.
 int ft_chat_send_image(const char* ip, uint16_t port, const char* base64);
 
+/// Queue a base64 AAC voice memo to `ip:port` (<=256KB, AAC encoded by the caller).
+/// The native side emits MSA|ip|id to bind the bubble, then delivery events by id.
+/// The receiver sees MRA|ip|device|base64.
+int ft_chat_send_audio(const char* ip, uint16_t port, const char* base64);
+
 /// Broadcast one announcement now and re-push the full peer table.
 void ft_chat_refresh(void);
 

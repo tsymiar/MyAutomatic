@@ -4,50 +4,40 @@ import SwiftUI
 
 extension ChatView {
     /// Collapsible right-hand column: full settings when expanded, icon-only when folded.
+    ///
+    /// Expanded layout is three stacked bands so nothing important scrolls out of
+    /// reach: a pinned title bar, a scrollable settings area that fills the
+    /// remaining height, and pinned action buttons with the collapse toggle at
+    /// the bottom.
     var controlPanel: some View {
-        VStack(spacing: TransferUI.spacingM) {
+        let panelWidth: CGFloat = 236
+
+        return VStack(spacing: 0) {
             if controlsExpanded {
+                // Pinned title bar.
+                HStack(spacing: TransferUI.spacingS) {
+                    Label("Chat Controls", systemImage: "slider.horizontal.3")
+                        .font(.headline)
+                }
+                .padding(.bottom, TransferUI.spacingS)
+
+                Divider()
+
+                // Scrollable settings — takes all height left over by the pinned bands.
                 ScrollView {
                     VStack(alignment: .leading, spacing: TransferUI.spacingM) {
-                        Text("Chat Controls").font(.headline)
-                        Divider()
-                        settingRow("Name", $core.chatName, placeholder: "Device name")
-                        settingRow("Chat port", $core.chatPort, placeholder: "39000", width: 70)
-                        settingRow("Discovery port", $core.chatDiscoveryPort,
-                                   placeholder: "39001", width: 70)
-                        settingRow("Discovery addr", $core.chatDiscoveryAddress,
-                                   placeholder: "239.255.88.2")
-                        Toggle("Switch to Chat on new message", isOn: $core.chatAutoSwitch)
-                            .font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if !core.chatAutoSwitch {
-                            Toggle("Hide message content in notifications",
-                                   isOn: $core.chatHideNotificationBody)
-                                .font(.callout)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                            Text("Off: macOS notification instead of switching.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .transition(.opacity)
-                        }
-                        Text("Restart chat to apply port and address changes.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        settingsSection
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, TransferUI.spacingS)
                 }
-                .frame(width: 220)
+                .frame(width: panelWidth)
                 .frame(maxHeight: .infinity)
-            } else {
-                VStack(spacing: TransferUI.spacingL) {
-                    startStopIcon
-                    refreshIcon
-                    clearIcon
-                }
-            }
 
-            Spacer(minLength: 0)
+                Divider()
 
-            if controlsExpanded {
+                // Pinned actions — never scroll away. Collapse toggle sits
+                // underneath, at the very bottom of the panel.
                 VStack(spacing: TransferUI.spacingS) {
                     startStopButton
                     HStack(spacing: TransferUI.spacingS) {
@@ -55,20 +45,89 @@ extension ChatView {
                         clearButton
                     }
                 }
-                .frame(width: 220)
-            }
+                .padding(.top, TransferUI.spacingS)
+                .frame(width: panelWidth)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { controlsExpanded.toggle() }
-            } label: {
-                Image(systemName: controlsExpanded ? "chevron.right" : "chevron.left")
+                collapseToggle
+                    .padding(.top, TransferUI.spacingXS)
+                    .frame(width: panelWidth)
+            } else {
+                VStack(spacing: TransferUI.spacingL) {
+                    startStopIcon
+                    refreshIcon
+                    clearIcon
+                    Spacer(minLength: 0)
+                    collapseToggle
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .buttonStyle(.borderless)
-            .help(controlsExpanded ? "Collapse controls" : "Expand controls")
         }
         .padding(TransferUI.spacingM)
+        // The parent HStack otherwise preserves the expanded panel's ideal width.
+        // Give both states an explicit width so folding visibly returns space to chat.
+        .frame(width: controlsExpanded ? 260 : 64)
         .frame(maxHeight: .infinity, alignment: .top)
+        .clipped()
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
+    }
+
+    /// Expand/collapse affordance. Sits at the bottom of the panel in both
+    /// states — beneath the action buttons when expanded, beneath the icon
+    /// strip when folded.
+    var collapseToggle: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { controlsExpanded.toggle() }
+        } label: {
+            Image(systemName: controlsExpanded ? "chevron.right" : "chevron.left")
+        }
+        .buttonStyle(.borderless)
+        .help(controlsExpanded ? "Collapse controls" : "Expand controls")
+    }
+
+    /// All editable settings, grouped with dividers to keep the scroll area tidy.
+    @ViewBuilder
+    var settingsSection: some View {
+        settingRow("Name", $core.chatName, placeholder: "Device name")
+        settingRow("Chat port", $core.chatPort, placeholder: "39000", width: 70)
+        settingRow("Discovery address", $core.chatDiscoveryAddress,
+                   placeholder: "239.255.88.2")
+        settingRow("Discovery port", $core.chatDiscoveryPort,
+                   placeholder: "39001", width: 70)
+
+        Divider()
+
+        Text("Voice input").font(.subheadline.bold())
+        Picker("Dictation language", selection: $core.speechLocale) {
+            ForEach(SpeechRecognizer.supportedLocales, id: \.identifier) { loc in
+                Text(loc.localizedString(forIdentifier: loc.identifier)
+                     ?? loc.identifier)
+                    .tag(loc.identifier)
+            }
+        }
+        .font(.callout)
+        Text("Tap the mic in the composer to dictate. On-device when available.")
+            .font(.caption)
+            .foregroundColor(.secondary)
+
+        Divider()
+
+        Toggle("Switch to Chat on new message", isOn: $core.chatAutoSwitch)
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+        if !core.chatAutoSwitch {
+            Toggle("Hide message content in notifications",
+                   isOn: $core.chatHideNotificationBody)
+                .font(.callout)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            Text("Off: macOS notification instead of switching.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .transition(.opacity)
+        }
+
+        Text("Restart chat to apply port and address changes.")
+            .font(.caption)
+            .foregroundColor(.secondary)
     }
 
     var startStopButton: some View {

@@ -25,6 +25,62 @@
 // 由 TransferBridge.cpp 指向 Swift 控制台（指针大小读写在这些平台上原子）
 LogOutputFunc g_logOutputFunc = nullptr;
 
+// ---- 每分片 CRC32 完整性校验 ----
+// 存显式头字段 crc32；0 = 无校验（旧版本对端恒 0），收发双方按 0 跳过
+
+// 增量 CRC32（IEEE，反射多项式 0xEDB88320），state=0 表示起始，与 zlib crc32 语义一致。
+static uint32_t crc32Update(uint32_t state, const char* data, size_t len)
+{
+    static const struct CrcTable {
+        uint32_t v[256];
+        CrcTable() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k) {
+                    c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                }
+                v[i] = c;
+            }
+        }
+    } table;
+
+    uint32_t c = state ^ 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        c = table.v[(c ^ static_cast<uint8_t>(data[i])) & 0xFFu] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void setChunkCrc(FileHeader& h, uint32_t crc)
+{
+    h.crc32 = crc;
+}
+
+static uint32_t getChunkCrc(const FileHeader& h)
+{
+    return h.crc32;
+}
+
+// ---- TCP keepalive 调优 ----
+// 系统默认空闲 2h 才探测；收敛为 10s 空闲 + 5s×3 次，约 25s 检出死连接
+static void tuneKeepalive(int sock)
+{
+    int opt = 1;
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+#ifdef TCP_KEEPALIVE
+    int idleSec = 10;
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPALIVE, &idleSec, sizeof(idleSec));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvlSec = 5;
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intvlSec, sizeof(intvlSec));
+#endif
+#ifdef TCP_KEEPCNT
+    int probes = 3;
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+#endif
+}
+
 static inline void fillHeader(FileHeader& h, uint16_t cmd)
 {
     memset(&h, 0, sizeof(h));
@@ -50,6 +106,7 @@ static void headerToNet(FileHeader& h)
     h.chunkCount = htonl(h.chunkCount);
     h.currentChunk = htonl(h.currentChunk);
     h.transSize = hton64(h.transSize);
+    h.crc32 = htonl(h.crc32);
 }
 
 /// 转换是对称的，网络序 -> 主机序复用同一个函数。
@@ -385,9 +442,9 @@ int TransferEngine::createClientSocket(const std::string& ip, unsigned short por
         return -1;
     }
 
-    // Keepalive 尽早发现断连；禁用 Nagle 降低发送延迟。
+    // Keepalive 尽早发现断连（10s 空闲即探测）；禁用 Nagle 降低发送延迟。
+    tuneKeepalive(sock);
     int opt = 1;
-    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 #ifdef SO_NOSIGPIPE
     setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
@@ -1145,8 +1202,9 @@ void TransferEngine::fileServerProcess()
             continue;
         }
 
-        // 禁用 Nagle 确保 header+filename 小包立即发出不分段
+        // Nagle 关闭；keepalive 参数见 tuneKeepalive
         int opt = 1;
+        tuneKeepalive(clientSock);
         setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 #ifdef SO_NOSIGPIPE
         setsockopt(clientSock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
@@ -1402,6 +1460,12 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
                 // 先记录路径再打开文件，使并发拉取期间也可被识别占用
                 session->currentFilePath = filePath;
 
+                // 扩大 filebuf（默认仅 4KB）：否则 256KB 分片被切成 64 次写盘调用
+                if (session->fileBuf.empty()) {
+                    session->fileBuf.resize(256 * 1024);
+                    session->recvFile.rdbuf()->pubsetbuf(session->fileBuf.data(),
+                        static_cast<std::streamsize>(session->fileBuf.size()));
+                }
                 session->recvFile.open(filePath, std::ios::binary | std::ios::trunc);
                 if (!session->recvFile.is_open()) {
                     // 本片数据仍在 socket 里，继续循环会把数据当下一个头解析。
@@ -1442,6 +1506,31 @@ void TransferEngine::clientHandler(int sock, const std::string& clientIp, unsign
                     session->recvFile.close();
                     session->active.store(false);
                     break;
+                }
+                // CRC 不符：中止并删半截文件，不让坏数据标成"传输完成"
+                uint32_t expectCrc = getChunkCrc(header);
+                if (expectCrc != 0) {
+                    uint32_t actualCrc = crc32Update(0, session->chunkBuf.data(),
+                                                     static_cast<size_t>(r));
+                    if (actualCrc != expectCrc) {
+                        LOG_ERR("%s chunk %u/%u CRC mismatch (expect=%08x actual=%08x) — aborting",
+                            statusPrefix.c_str(), header.currentChunk, header.chunkCount,
+                            expectCrc, actualCrc);
+                        if (session->recvFile.is_open()) {
+                            session->recvFile.close();
+                        }
+                        if (!session->currentFilePath.empty()) {
+                            remove(session->currentFilePath.c_str());
+                        }
+                        session->currentFilePath.clear();
+                        if (m_progressCallback) {
+                            m_progressCallback(session->transSize.load(), header.fileSize,
+                                statusPrefix + "Data corrupted (CRC mismatch)",
+                                FT_EVT_TRANSFER_CANCELLED);
+                        }
+                        session->active.store(false);
+                        break;
+                    }
                 }
                 // C++17 没有 atomic 的 operator+=，用 fetch_add
                 session->transSize.fetch_add(r, std::memory_order_relaxed);
@@ -1659,10 +1748,9 @@ int TransferEngine::sendSliceData(int sock, const std::string& filePath, uint64_
     uint64_t lastSpeedBytes = 0;
     bool cancelled = false;
     int ret = 0;
-    std::vector<char> buffer;
-    if (fileSize > 0) {
-        buffer.resize(chunkSize);  // 跨分片复用，避免每片分配并零初始化 256KB
-    }
+    // 头并入同一缓冲：每片一次 sendAll
+    constexpr size_t kHdrSize = sizeof(FileHeader);
+    std::vector<char> buffer(kHdrSize + (fileSize > 0 ? chunkSize : 0));
 
     for (uint32_t i = 0; i < chunkCount && runFlag.load(); ++i) {
         // 取消在分片边界生效：向对端发 CMD_CANCEL，由其停止接收并回调取消事件
@@ -1681,10 +1769,11 @@ int TransferEngine::sendSliceData(int sock, const std::string& filePath, uint64_
 
         // 按剩余字节算本片大小（与服务端一致）；空文件只发头不读数据
         std::streamsize bytesRead = 0;
+        char* dataPtr = buffer.data() + kHdrSize;
         if (fileSize > 0) {
             uint64_t remain = fileSize - (uint64_t)i * chunkSize;
             uint32_t dataSize = (remain > chunkSize) ? chunkSize : (uint32_t)remain;
-            file.read(buffer.data(), dataSize);
+            file.read(dataPtr, dataSize);
             bytesRead = file.gcount();
             if ((uint64_t)bytesRead < dataSize) {
                 // 读盘短读：不能当成功发出
@@ -1695,13 +1784,17 @@ int TransferEngine::sendSliceData(int sock, const std::string& filePath, uint64_
             }
         }
 
-        // 头与数据同一临界区发出，否则服务端会把命令头当文件数据读入
-        FileHeader netHeader = header;
-        headerToNet(netHeader);
+        // 每片携带 CRC32；接收端落盘前校验
+        setChunkCrc(header, bytesRead > 0
+            ? crc32Update(0, dataPtr, static_cast<size_t>(bytesRead)) : 0);
+
+        // 头并入缓冲头部：一次 sendAll 发出 64B 头 + 数据（临界区防 CMD_CANCEL 交织）
+        headerToNet(header);
+        memcpy(buffer.data(), &header, kHdrSize);
         {
             std::lock_guard<std::mutex> lock(m_sendMutex);
-            if (sendAll(sock, &netHeader, sizeof(netHeader)) < 0
-                || (bytesRead > 0 && sendAll(sock, buffer.data(), bytesRead) < 0)) {
+            if (sendAll(sock, buffer.data(),
+                        kHdrSize + static_cast<size_t>(bytesRead)) < 0) {
                 LOG_ERR("sendAll() failed at chunk %u/%u", i, chunkCount);
                 ret = -3;
                 break;
@@ -1909,7 +2002,12 @@ int TransferEngine::receivePullData(int sock, const std::string& fileName, uint6
 {
     std::string filePath = uniqueSavePath(savePath(), fileName);
 
-    std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+    // 扩大 filebuf（默认仅 4KB）：须在 open 前调用，256KB 分片一次写盘
+    std::vector<char> outBuf(256 * 1024);
+    std::ofstream out;
+    out.rdbuf()->pubsetbuf(outBuf.data(),
+        static_cast<std::streamsize>(outBuf.size()));
+    out.open(filePath, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         LOG_ERR("receivePullData: failed to open file %s", filePath.c_str());
         return -1;
@@ -2009,6 +2107,22 @@ int TransferEngine::receivePullData(int sock, const std::string& fileName, uint6
             LOG_ERR("receivePullData: file write failed (disk full?) — aborting");
             out.close();
             return -7;
+        }
+        // CRC 不符：删半截文件并报错
+        uint32_t expectCrc = getChunkCrc(header);
+        if (expectCrc != 0) {
+            uint32_t actualCrc = crc32Update(0, buf.data(), static_cast<size_t>(r));
+            if (actualCrc != expectCrc) {
+                LOG_ERR("receivePullData: chunk %u/%u CRC mismatch (expect=%08x actual=%08x)",
+                    header.currentChunk, header.chunkCount, expectCrc, actualCrc);
+                out.close();
+                remove(filePath.c_str());
+                if (m_progressCallback) {
+                    m_progressCallback(received, fileSize,
+                        "Data corrupted (CRC mismatch)", FT_EVT_TRANSFER_CANCELLED);
+                }
+                return -10;
+            }
         }
         received += r;
 

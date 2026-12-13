@@ -70,6 +70,14 @@ int ft_chat_send_image(const char* ip, uint16_t port, const char* base64)
     return LanMessenger::instance().sendImage(ip, port, base64);
 }
 
+int ft_chat_send_audio(const char* ip, uint16_t port, const char* base64)
+{
+    if (ip == nullptr || base64 == nullptr) {
+        return -1;
+    }
+    return LanMessenger::instance().sendAudio(ip, port, base64);
+}
+
 void ft_chat_refresh(void)
 {
     LanMessenger::instance().refresh();

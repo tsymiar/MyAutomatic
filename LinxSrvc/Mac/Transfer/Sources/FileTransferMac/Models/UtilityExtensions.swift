@@ -14,6 +14,12 @@ func formatBytes(_ bytes: UInt64) -> String {
     }
 }
 
+/// Transfer rate readout, e.g. "12.3 MB/s"; empty when idle.
+func formatSpeed(_ bytesPerSecond: Double) -> String {
+    guard bytesPerSecond > 0 else { return "" }
+    return formatBytes(UInt64(bytesPerSecond)) + "/s"
+}
+
 // MARK: - Date formatter
 
 let timeFormatter: DateFormatter = {

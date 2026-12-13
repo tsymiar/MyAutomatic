@@ -9,6 +9,11 @@ struct ChatView: View {
     @EnvironmentObject var core: TransferCore
     @State var previewImage: NSImage?
     @State var controlsExpanded = false
+    // Drives the pulsing ring around the mic button while dictating.
+    @State private var micPulse = false
+    // Transient error toast (auto-dismisses; no inline error row).
+    @State private var toastMessage: String?
+    @State private var toastDismissWork: DispatchWorkItem?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,6 +33,42 @@ struct ChatView: View {
                 ImagePreview(image: image) { previewImage = nil }
             }
         }
+        // Transient error toast, floating above the composer.
+        .overlay(alignment: .bottom) {
+            if let message = toastMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.red)
+                    Text(message)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.regularMaterial,
+                            in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.red.opacity(0.5), lineWidth: 1))
+                .padding(.bottom, 18)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .onChange(of: core.speechRecognizer.errorMessage) { error in
+            guard let error, !error.isEmpty else { return }
+            showToast(error)
+        }
+    }
+
+    // MARK: - Error toast
+
+    private func showToast(_ message: String) {
+        toastDismissWork?.cancel()
+        withAnimation { toastMessage = message }
+        let work = DispatchWorkItem {
+            withAnimation { toastMessage = nil }
+        }
+        toastDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
     }
 
     private var header: some View {
@@ -107,9 +148,16 @@ struct ChatView: View {
                     }
                 }
             }
+            // While dictating, mirror each partial transcript into the draft.
+            .onChange(of: core.speechRecognizer.transcript) { newText in
+                if core.speechRecognizer.isRecording && !newText.isEmpty {
+                    core.chatDraft = newText
+                }
+            }
 
             Divider()
 
+            VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: TransferUI.spacingS) {
                 Button {
                     core.chooseChatImage()
@@ -124,10 +172,76 @@ struct ChatView: View {
                 .help("Send a photo (or drop one here)")
                 .disabled(!core.chatRunning || core.chatTargetIP.isEmpty)
 
-                MacTextField(text: $core.chatDraft, placeholder: "type a message…",
-                             height: 32,
-                             isDisabled: !core.chatRunning || core.chatTargetIP.isEmpty,
-                             onSubmit: { core.sendChatMessage() })
+                // Voice message: tap to record, tap again to send, discard from
+                // the status row below. Mutually exclusive with dictation.
+                Button {
+                    core.toggleVoiceMemo()
+                } label: {
+                    Image(systemName: core.voiceRecorder.isRecording
+                          ? "stop.circle.fill" : "waveform")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(core.voiceRecorder.isRecording
+                                         ? .white : .accentColor)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(
+                            core.voiceRecorder.isRecording
+                                ? Color.red
+                                : Color.accentColor.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .help(core.voiceRecorder.isRecording
+                      ? "Send voice message" : "Record a voice message (tap again to send)")
+                .disabled(!core.chatRunning || core.chatTargetIP.isEmpty)
+
+                // Compose field with the dictation mic docked inside its
+                // right edge (like a search field's clear button).
+                ZStack(alignment: .trailing) {
+                    MacTextField(text: $core.chatDraft,
+                                 placeholder: core.speechRecognizer.isRecording
+                                     ? "listening…" : "type a message…",
+                                 height: 32,
+                                 isDisabled: !core.chatRunning || core.chatTargetIP.isEmpty,
+                                 onSubmit: { core.sendChatMessage() })
+
+                    // Voice dictation (Apple Speech). Tap to start/stop; the
+                    // transcript streams into the draft via onChange below.
+                    Button {
+                        core.toggleVoiceInput()
+                    } label: {
+                        Image(systemName: core.speechRecognizer.isRecording
+                              ? "mic.fill" : "mic")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(core.speechRecognizer.isRecording
+                                             ? .white : .secondary)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(
+                                core.speechRecognizer.isRecording
+                                    ? Color.red
+                                    : Color.secondary.opacity(0.12)))
+                            // Pulsing ring makes live-recording unmistakable.
+                            .overlay(
+                                Group {
+                                    if core.speechRecognizer.isRecording {
+                                        Circle()
+                                            .stroke(Color.red, lineWidth: 1.5)
+                                            .scaleEffect(micPulse ? 1.35 : 1.05)
+                                            .opacity(micPulse ? 0.1 : 0.6)
+                                            .animation(.easeInOut(duration: 0.8)
+                                                .repeatForever(autoreverses: true),
+                                                       value: micPulse)
+                                    }
+                                }
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 5)
+                    .help(core.speechRecognizer.isRecording
+                          ? "Stop dictation" : "Dictate a message")
+                    .disabled(!core.chatRunning || core.chatTargetIP.isEmpty)
+                    .onChange(of: core.speechRecognizer.isRecording) { recording in
+                        micPulse = recording
+                    }
+                }
                 Button {
                     core.sendChatMessage()
                 } label: {
@@ -143,6 +257,38 @@ struct ChatView: View {
                 .help("send message")
             }
             .padding(TransferUI.spacingM)
+
+            if core.speechRecognizer.isRecording {
+                HStack(spacing: 6) {
+                    Circle().fill(Color.red).frame(width: 6, height: 6)
+                    Text("Listening… tap the mic again to stop")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, TransferUI.spacingM)
+            }
+            if core.voiceRecorder.isRecording {
+                HStack(spacing: 6) {
+                    Circle().fill(Color.red).frame(width: 6, height: 6)
+                    Text(String(format: "Recording voice message… %d:%02d (tap the red button to send, max 30s)",
+                                Int(core.voiceRecorder.elapsed) / 60,
+                                Int(core.voiceRecorder.elapsed) % 60))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 0)
+                    Button {
+                        core.cancelVoiceMemo()
+                    } label: {
+                        Label("Discard", systemImage: "xmark.circle")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Discard this memo")
+                }
+                .padding(.horizontal, TransferUI.spacingM)
+            }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDrop(of: [UTType.image], isTargeted: nil) { providers in

@@ -22,16 +22,20 @@ struct ChatMessage: Identifiable, Equatable {
     var status: Status = .delivered
     /// Decoded JPEG bytes for a photo bubble; nil for text.
     var imageData: Data?
+    /// Decoded AAC bytes for a voice memo bubble; nil for other kinds.
+    var audioData: Data?
+    /// Recording length in seconds, shown on the voice bubble.
+    var audioDuration: TimeInterval = 0
 
     enum Kind: String { case sent, received, system }
     enum Status: String { case sending, delivered, failed }
 }
 
-/// Next MST/MSI event: create a bubble or re-bind a restored one (FIFO, event order = call order).
+/// Next MST/MSI/MSA event: create a bubble or re-bind a restored one (FIFO, event order = call order).
 /// Restores carry a signature so stale retries can't bind the wrong bubble.
 enum ExpectedBubble: Equatable {
     case new
-    case restore(id: UUID, peerIP: String, body: String, isImage: Bool)
+    case restore(id: UUID, peerIP: String, body: String, isImage: Bool, isAudio: Bool)
 }
 
 /// Parsed form of the native event payloads pushed by LanMessenger.
@@ -42,9 +46,11 @@ enum ChatEvent {
     case listening(ip: String, port: UInt16, name: String)
     case sending(ip: String, messageID: UInt64, body: String)
     case sendingImage(ip: String, messageID: UInt64)
+    case sendingAudio(ip: String, messageID: UInt64)
     case delivery(ip: String, messageID: UInt64, delivered: Bool, detail: String)
     case received(ip: String, name: String, body: String)
     case image(ip: String, name: String, base64: String)
+    case audio(ip: String, name: String, base64: String)
     case unknown
 
     /// Splits on `|` with a cap so the message body can contain the delimiter.
@@ -87,9 +93,11 @@ enum ChatEvent {
         case "MLN": return parseListening(text)
         case "MST": return parseSending(text)
         case "MSI": return parseSendingImage(text)
+        case "MSA": return parseSendingAudio(text)
         case "MDV", "MUD", "MSF": return parseDelivery(text, verb: verb)
         case "MRT": return parseReceived(text)
         case "MRI": return parseImage(text)
+        case "MRA": return parseAudio(text)
         default: return .unknown
         }
     }
@@ -112,6 +120,12 @@ enum ChatEvent {
         return .sendingImage(ip: parts[1], messageID: id)
     }
 
+    private static func parseSendingAudio(_ text: String) -> ChatEvent {
+        let parts = fields(text, 3)
+        guard parts.count >= 3, let id = UInt64(parts[2]) else { return .unknown }
+        return .sendingAudio(ip: parts[1], messageID: id)
+    }
+
     private static func parseDelivery(_ text: String, verb: String) -> ChatEvent {
         let parts = fields(text, 4)
         guard parts.count >= 3, let id = UInt64(parts[2]) else { return .unknown }
@@ -130,5 +144,11 @@ enum ChatEvent {
         let parts = fields(text, 4)
         guard parts.count >= 4 else { return .unknown }
         return .image(ip: parts[1], name: parts[2], base64: parts[3])
+    }
+
+    private static func parseAudio(_ text: String) -> ChatEvent {
+        let parts = fields(text, 4)
+        guard parts.count >= 4 else { return .unknown }
+        return .audio(ip: parts[1], name: parts[2], base64: parts[3])
     }
 }

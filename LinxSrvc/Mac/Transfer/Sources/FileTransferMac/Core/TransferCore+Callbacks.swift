@@ -99,6 +99,7 @@ extension TransferCore {
         updateActiveTask(evt: evt, current: current, serverSide: serverSide)
         if evt == evtReceiveStart { beginReceiveTask(total: total, status: status, serverSide: serverSide) }
         if evt == evtComplete || evt == evtCancelled {
+            zeroTransferSpeed()
             finishTerminalTask(evt: evt, status: status, serverSide: serverSide)
         }
     }
@@ -122,6 +123,7 @@ extension TransferCore {
         }
         if transferredBytes != current { transferredBytes = current }
         if totalBytes != total { totalBytes = total }
+        updateTransferSpeed(current)
         // Server-side progress carries an [ip:port] prefix; client-side does not. Route on that.
         if text.hasPrefix("[") {
             if status.server != text { status.server = text }

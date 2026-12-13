@@ -1,5 +1,6 @@
 import Foundation
 import FileTransferCore
+import Combine
 
 // ──────────────────────────────────────────────────────────────────────────────
 //  TransferCore — thin Swift wrapper around the C++ TransferEngine (via C bridge)
@@ -101,9 +102,49 @@ final class TransferCore: ObservableObject {
     @Published var totalBytes: UInt64 = 0
     @Published var progress: Double = 0           // 0.0 … 1.0
 
+    /// Server progress bar auto-hide. After a receive completes the bar stays up
+    /// briefly, then hides. Lives here (not in ServerView @State) so the
+    /// hidden/shown state survives tab switches — the view is recreated on return.
+    @Published var serverProgressBarHidden = false
+    private var serverBarAutoHideTask: Task<Void, Never>?
+    private static let serverBarAutoHideDelay: UInt64 = 3_000_000_000
+
+    /// Drives the auto-hide from ServerView's onChange(of: progress).
+    func handleServerProgressChange(_ newValue: Double) {
+        guard totalBytes > 0 else { return }
+        if newValue >= 1.0 {
+            // Server-side progress carries the "[ip:port] " prefix; a client-side
+            // send completing must not hide the bar on the Receive tab.
+            guard status.server.hasPrefix("[") else { return }
+            serverBarAutoHideTask?.cancel()
+            serverBarAutoHideTask = Task { [delay = Self.serverBarAutoHideDelay] in
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled else { return }
+                serverProgressBarHidden = true
+                serverBarAutoHideTask = nil
+            }
+        } else {
+            // A new transfer started: cancel the pending hide and show the bar again.
+            showServerProgressBar()
+        }
+    }
+
+    /// Cancel a pending auto-hide and make the bar visible again.
+    func showServerProgressBar() {
+        serverBarAutoHideTask?.cancel()
+        serverBarAutoHideTask = nil
+        if serverProgressBarHidden { serverProgressBarHidden = false }
+    }
+
     @Published var isBusy = false                 // true while sending
     @Published var isConnecting = false           // true while ft_connect is in flight
     @Published var pendingPartialNames: [String] = []  // cancelled sends awaiting partial-file deletion
+
+    /// Transfer rate sampled from progress callbacks, bytes/s; 0 when idle.
+    /// Shared by both roles — it tracks the same shared transferredBytes counter.
+    @Published var transferSpeed: Double = 0
+    private var speedLastBytes: UInt64 = 0
+    private var speedLastTime: Double = 0
 
     // MARK: - LAN chat state
 
@@ -114,11 +155,36 @@ final class TransferCore: ObservableObject {
     @Published var chatTargetPort: UInt16 = 39000
     @Published var chatDraft = ""
 
+    /// Voice dictation for the chat compose box. Owns its own audio/permission state.
+    let speechRecognizer = SpeechRecognizer()
+    /// Voice message capture (AAC) and playback, both nested observable objects.
+    let voiceRecorder = VoiceMemoRecorder()
+    let voicePlayer = VoiceMemoPlayer()
+    /// Re-emits the nested observable objects' change notifications. SwiftUI's
+    /// @EnvironmentObject only observes TransferCore itself — @Published changes
+    /// on a nested ObservableObject would otherwise never re-render any view
+    /// (mic button, listening row, transcript mirror all depend on this).
+    private var nestedForwarding: [AnyCancellable] = []
+
+    init() {
+        nestedForwarding = [
+            speechRecognizer.objectWillChange,
+            voiceRecorder.objectWillChange,
+            voicePlayer.objectWillChange,
+        ].map { publisher in
+            publisher.sink { [weak self] _ in self?.objectWillChange.send() }
+        }
+        // A memo that reaches the 30s cap auto-sends what's on tape.
+        voiceRecorder.onHitCap = { [weak self] in self?.sendVoiceMemo() }
+    }
+
     /// Maps a stable bubble id to the native message id used by delivery
     /// events, kept out of ChatMessage so the model stays diffable.
     var chatPendingMessages: [UUID: (String, UInt64)] = [:]
     /// Compressed JPEG waiting for the native MSI event, in send order.
     var chatOutgoingImages: [Data] = []
+    /// Voice memo (AAC bytes + duration) waiting for the native MSA event, in send order.
+    var chatOutgoingAudio: [(data: Data, duration: TimeInterval)] = []
     /// FIFO matching native MST/MSI event order (see ExpectedBubble).
     var chatExpectedSends: [ExpectedBubble] = []
 
@@ -282,6 +348,25 @@ final class TransferCore: ObservableObject {
 
     // MARK: - Progress reset
 
+    /// Feed the sampler from a progress callback; emits a lightly smoothed rate.
+    func updateTransferSpeed(_ current: UInt64) {
+        let now = Date().timeIntervalSinceReferenceDate
+        defer { speedLastBytes = current; speedLastTime = now }
+        // Bytes went backwards (a new transfer started) or first callback: reseed without a bogus spike.
+        if current < speedLastBytes || speedLastTime == 0 { return }
+        let dt = now - speedLastTime
+        guard dt >= 0.1 else { return }  // skip micro-intervals; they would spike the rate
+        let instant = Double(current - speedLastBytes) / dt
+        transferSpeed = transferSpeed > 0 ? instant * 0.6 + transferSpeed * 0.4 : instant
+    }
+
+    /// Zero the rate readout and reseed the sampler.
+    func zeroTransferSpeed() {
+        speedLastBytes = 0
+        speedLastTime = 0
+        transferSpeed = 0
+    }
+
     /// Reset progress state — called when switching to Receive tab
     /// so the previous send-completion bar doesn't linger.
     func resetProgress() {
@@ -291,6 +376,7 @@ final class TransferCore: ObservableObject {
         isBusy = false
         transferFileName = ""
         status.client = ""
+        zeroTransferSpeed()
     }
 
     /// Reset the progress bar only when no client send/pull is in flight.
@@ -304,6 +390,7 @@ final class TransferCore: ObservableObject {
         progress = 0
         transferFileName = ""
         status.server = ""
+        zeroTransferSpeed()
     }
 
     // MARK: - Utilities

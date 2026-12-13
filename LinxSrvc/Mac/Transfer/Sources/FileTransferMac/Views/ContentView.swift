@@ -221,6 +221,19 @@ struct ContentView: View {
             .padding(.horizontal, TransferUI.spacingL)
             .padding(.top, TransferUI.spacingS)
 
+            // Hidden buttons bind ← / → to tab switching (wraps around). A focused
+            // NSTextField field editor consumes arrow keys first, so caret movement
+            // in text fields is unaffected.
+            HStack {
+                Button("Previous Tab") { switchTab(by: -1) }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                Button("Next Tab") { switchTab(by: 1) }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+
             Divider()
                 .padding(.top, TransferUI.spacingS)
 
@@ -276,6 +289,12 @@ struct ContentView: View {
             }
             core.stopPeerDiscovery()
         }
+    }
+
+    /// Wrap-around tab switch for the ← / → shortcuts.
+    private func switchTab(by delta: Int) {
+        let count = 4
+        selectedTab = ((selectedTab + delta) % count + count) % count
     }
 
     /// macOS notification for a peer message (auto-switch off).
