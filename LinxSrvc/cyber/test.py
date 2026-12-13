@@ -135,7 +135,8 @@ def test_help_command():
 
 def test_import_chat():
     """测试 7: 聊天记录导入工具"""
-    import subprocess
+    # 测试执行固定脚本路径
+    import subprocess  # nosec B404
     import tempfile
 
     print("测试 7: 聊天记录导入")
@@ -151,10 +152,10 @@ def test_import_chat():
         out = Path(tmp) / "out" / "chat.txt"
         base = [sys.executable, str(script), "--input", str(src),
                 "--output", str(out), "--me", "我"]
-        rc = subprocess.run(base + ["--dry-run"], capture_output=True, text=True, check=False)
+        rc = subprocess.run(base + ["--dry-run"], capture_output=True, text=True, check=False)  # nosec B603
         assert rc.returncode == 0, f"dry-run 失败: {rc.stderr}"
         assert "小酒窝" in rc.stdout, f"说话人识别异常: {rc.stdout}"
-        rc = subprocess.run(base, capture_output=True, text=True, check=False)
+        rc = subprocess.run(base, capture_output=True, text=True, check=False)  # nosec B603
         assert rc.returncode == 0, f"转换失败: {rc.stderr}"
         content = out.read_text(encoding="utf-8")
         assert "我: 在的" in content and "对方: 在吗" in content, f"输出内容异常: {content}"
@@ -317,7 +318,8 @@ def test_full_pipeline():
     """测试 9: 全流程（导入 -> raw -> ShareGPT -> 数据集 -> 训练配置，含 OCR 分支）"""
     import importlib.util
     import json
-    import subprocess
+    # 测试执行固定脚本路径
+    import subprocess  # nosec B404
     import tempfile
 
     print("测试 9: 全流程")
@@ -352,7 +354,7 @@ def test_full_pipeline():
                     "--input", str(src), "--output", str(raw), "--me", "我",
                     "--sharegpt", "--train-output", str(train),
                     "--val-output", str(val), "--val-ratio", "0.5"]
-        rc = subprocess.run(importer, capture_output=True, text=True, check=False)
+        rc = subprocess.run(importer, capture_output=True, text=True, check=False)  # nosec B603
         assert rc.returncode == 0, f"导入失败: {rc.stderr}"
         assert rc.stdout.count("条 ->") == 2, f"应导入 2 个会话: {rc.stdout}"
 
@@ -381,7 +383,7 @@ def test_full_pipeline():
 
         # 3) prepare_data 走另一条路径，对话数应一致
         prepared = tmp / "prepared.txt"
-        rc = subprocess.run([sys.executable, str(cyber_dir / "scripts" / "prepare_data.py"),
+        rc = subprocess.run([sys.executable, str(cyber_dir / "scripts" / "prepare_data.py"),  # nosec B603
                              "--input", str(raw), "--output", str(prepared),
                              "--self_name", "我", "--other_name", "对方"],
                             capture_output=True, text=True, check=False)
@@ -392,12 +394,12 @@ def test_full_pipeline():
 
         # 4) 数据集加载（无 torch 时退化为结构校验）
         try:
-            import torch  # noqa: F401
             dataset_mod = load_module("cyber_dataset", cyber_dir / "corpus" / "dataset.py")
 
             class DummyTokenizer:
                 pad_token = None
-                eos_token = "<eos>"
+                # tokenizer 结束标记，不是凭据
+                eos_token = "<eos>"  # nosec B105
 
                 def __call__(self, text, **kwargs):
                     ids = [len(text) % 97 + 1]
@@ -449,7 +451,7 @@ def test_full_pipeline():
                     cmd = [sys.executable, str(cyber_dir / "scripts" / "import_chat.py"),
                            "--input", str(shots), "--output", str(output), "--me", "我",
                            "--ocr", "--exclude", "photo.jpg"]
-                    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    return subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603
 
                 ocr_raw = tmp / "ocr_raw.txt"
                 rc = run_ocr(ocr_raw)

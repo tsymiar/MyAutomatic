@@ -6,7 +6,6 @@ import AppKit
 /// Fixed pseudo-random bar heights so the waveform looks organic but stable.
 private let voiceBarHeights: [CGFloat] = [5, 9, 12, 7, 10, 5, 8, 13, 6, 9, 11, 5, 8, 12, 7, 10]
 
-
 extension ChatView {
     @ViewBuilder
     func bubble(_ message: ChatMessage) -> some View {

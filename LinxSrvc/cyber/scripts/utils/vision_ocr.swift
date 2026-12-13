@@ -44,7 +44,7 @@ for observation in request.results ?? [] {
         "y": box.origin.y,
         "w": box.width,
         "h": box.height,
-        "conf": candidate.confidence,
+        "conf": candidate.confidence
     ]
     if let data = try? JSONSerialization.data(withJSONObject: payload),
        let line = String(data: data, encoding: .utf8) {

@@ -1,3 +1,6 @@
+// Chat events and message handling stay together to avoid cross-file jumps
+// swiftlint:disable file_length
+
 import Foundation
 import AppKit
 import ImageIO

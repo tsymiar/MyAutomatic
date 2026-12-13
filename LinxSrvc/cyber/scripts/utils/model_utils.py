@@ -22,7 +22,6 @@ def load_base_model(model_path, load_in_4bit=False, torch_dtype=torch.float16):
     try:
         model_kwargs = {
             "torch_dtype": torch_dtype,
-            "device_map": "auto",
             "trust_remote_code": True,
         }
 
@@ -36,6 +35,13 @@ def load_base_model(model_path, load_in_4bit=False, torch_dtype=torch.float16):
                 bnb_4bit_quant_type="nf4",
             )
             model_kwargs["quantization_config"] = quantization_config
+            # 4bit 权重只能由 accelerate 放置
+            model_kwargs["device_map"] = "auto"
+        elif torch.cuda.is_available():
+            # 普通精度直接落到单卡：device_map="auto" 会残留 meta 权重，
+            # LoRA 反向时报「expected device meta」，而先建 CPU 模型再搬卡会翻倍占内存
+            model_kwargs["device_map"] = "cuda"
+            model_kwargs["low_cpu_mem_usage"] = True
 
         model = AutoModelForCausalLM.from_pretrained(
             model_path,

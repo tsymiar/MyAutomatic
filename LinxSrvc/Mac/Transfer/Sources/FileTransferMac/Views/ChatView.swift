@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 
 // MARK: - Chat View (LAN text/photo chat over KCP, interoperable with Device2Device)
 
+// The view body and its state stay together; subviews live in sibling extensions
+// swiftlint:disable type_body_length
 struct ChatView: View {
     @EnvironmentObject var core: TransferCore
     @State var previewImage: NSImage?

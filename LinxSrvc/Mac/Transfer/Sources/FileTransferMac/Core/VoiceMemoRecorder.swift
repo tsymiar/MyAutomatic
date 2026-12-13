@@ -47,7 +47,7 @@ final class VoiceMemoRecorder: ObservableObject {
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 16000.0,
             AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 32000,
+            AVEncoderBitRateKey: 32000
         ]
         do {
             let recorder = try AVAudioRecorder(url: url, settings: settings)

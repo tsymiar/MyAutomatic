@@ -56,8 +56,8 @@ class Trainer:
         self.config = config
         self.args = args
         self.device = self._setup_device()
-        self._setup_logging()
         self.writer = None  # 先初始化为 None
+        self._setup_logging()
         try:
             self._load_model_and_tokenizer()
             self._apply_lora()
@@ -110,8 +110,10 @@ class Trainer:
             filename=log_file,
             level=logging.INFO,
             format='%(asctime)s - %(levelname)s - %(message)s',
-            filemode='w'  # 每次训练创建新日志
+            filemode='w',  # 每次训练创建新日志
+            force=True,
         )
+        logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
         self.writer = SummaryWriter(self.log_dir)
         logging.info(f"日志文件: {log_file}")
         logging.info(f"TensorBoard日志: {self.log_dir}")
@@ -192,7 +194,7 @@ class Trainer:
                 sampler=train_sampler,
                 shuffle=(train_sampler is None),
                 num_workers=data_cfg['num_workers'],
-                pin_memory=True,
+                pin_memory=False,
                 drop_last=True,  # 确保梯度累积时批次大小一致
                 collate_fn=collator,
             )
@@ -201,7 +203,7 @@ class Trainer:
                 batch_size=self.config['training']['val_batch_size'],
                 shuffle=False,
                 num_workers=data_cfg['num_workers'],
-                pin_memory=True,
+                pin_memory=False,
                 collate_fn=collator,
             )
 
@@ -232,6 +234,67 @@ class Trainer:
         self.use_fp16 = bool(self.config['training'].get('fp16', False)) and torch.cuda.is_available()
         self.scaler = torch.cuda.amp.GradScaler(enabled=True) if self.use_fp16 else None
 
+    def _train_one_epoch(self, epoch, gradient_accumulation_steps):
+        """执行一个 epoch 的梯度累积训练，返回平均训练损失"""
+        self.model.train()
+        total_loss = 0
+        self.optimizer.zero_grad()
+
+        progress_bar = tqdm(self.train_loader, desc=f'Epoch {epoch}', disable=(self.args.local_rank > 0))
+
+        for step, batch in enumerate(progress_bar):
+            input_ids = batch['input_ids'].to(self.device)
+            attention_mask = batch['attention_mask'].to(self.device)
+            labels = batch['labels'].to(self.device)
+
+            # 混合精度前向传播
+            autocast_device = 'cuda' if self.device.type == 'cuda' else 'cpu'
+            with torch.amp.autocast(device_type=autocast_device, enabled=self.use_fp16):
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels
+                )
+                loss = outputs.loss / gradient_accumulation_steps  # 归一化损失
+
+            # 反向传播
+            if self.use_fp16 and self.scaler:
+                self.scaler.scale(loss).backward()
+            else:
+                loss.backward()
+
+            # 梯度累积：达到累积步数后更新参数
+            if (step + 1) % gradient_accumulation_steps == 0:
+                # 梯度裁剪
+                if self.config['training']['grad_clip'] > 0:
+                    if self.use_fp16 and self.scaler:
+                        self.scaler.unscale_(self.optimizer)
+                    nn.utils.clip_grad_norm_(self.model.parameters(), self.config['training']['grad_clip'])
+
+                # 更新参数
+                if self.use_fp16 and self.scaler:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    self.optimizer.step()
+
+                self.optimizer.zero_grad()
+                self.scheduler.step()
+
+            total_loss += loss.item() * gradient_accumulation_steps
+            progress_bar.set_postfix(loss=loss.item() * gradient_accumulation_steps)
+
+            if self.args.local_rank in [0, -1] and step % 50 == 0:
+                logging.info(f'Epoch {epoch} step {step}/{len(self.train_loader)} - '
+                             f'Loss: {loss.item() * gradient_accumulation_steps:.4f}')
+
+            # 记录学习率
+            if self.args.local_rank in [0, -1] and step % 100 == 0:
+                current_lr = self.optimizer.param_groups[0]['lr']
+                self.writer.add_scalar('Learning_Rate', current_lr, epoch * len(self.train_loader) + step)
+
+        return total_loss / len(self.train_loader)
+
     def train(self):
         """训练循环"""
         best_val_loss = float('inf')
@@ -246,60 +309,7 @@ class Trainer:
             if self.train_sampler is not None:
                 self.train_sampler.set_epoch(epoch)
 
-            self.model.train()
-            total_loss = 0
-            self.optimizer.zero_grad()
-
-            progress_bar = tqdm(self.train_loader, desc=f'Epoch {epoch}', disable=(self.args.local_rank != 0))
-
-            for step, batch in enumerate(progress_bar):
-                input_ids = batch['input_ids'].to(self.device)
-                attention_mask = batch['attention_mask'].to(self.device)
-                labels = batch['labels'].to(self.device)
-
-                # 混合精度前向传播
-                autocast_device = 'cuda' if self.device.type == 'cuda' else 'cpu'
-                with torch.amp.autocast(device_type=autocast_device, enabled=self.use_fp16):
-                    outputs = self.model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        labels=labels
-                    )
-                    loss = outputs.loss / gradient_accumulation_steps  # 归一化损失
-
-                # 反向传播
-                if self.use_fp16 and self.scaler:
-                    self.scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-
-                # 梯度累积：达到累积步数后更新参数
-                if (step + 1) % gradient_accumulation_steps == 0:
-                    # 梯度裁剪
-                    if self.config['training']['grad_clip'] > 0:
-                        if self.use_fp16 and self.scaler:
-                            self.scaler.unscale_(self.optimizer)
-                        nn.utils.clip_grad_norm_(self.model.parameters(), self.config['training']['grad_clip'])
-
-                    # 更新参数
-                    if self.use_fp16 and self.scaler:
-                        self.scaler.step(self.optimizer)
-                        self.scaler.update()
-                    else:
-                        self.optimizer.step()
-
-                    self.optimizer.zero_grad()
-                    self.scheduler.step()
-
-                total_loss += loss.item() * gradient_accumulation_steps
-                progress_bar.set_postfix(loss=loss.item() * gradient_accumulation_steps)
-
-                # 记录学习率
-                if self.args.local_rank in [0, -1] and step % 100 == 0:
-                    current_lr = self.optimizer.param_groups[0]['lr']
-                    self.writer.add_scalar('Learning_Rate', current_lr, epoch * len(self.train_loader) + step)
-
-            avg_loss = total_loss / len(self.train_loader)
+            avg_loss = self._train_one_epoch(epoch, gradient_accumulation_steps)
 
             # 验证
             val_loss = self.validate()

@@ -1,3 +1,6 @@
+// State and small helpers stay here; behaviour is split across topic extensions
+// swiftlint:disable file_length
+
 import Foundation
 import FileTransferCore
 import Combine
@@ -17,6 +20,8 @@ import Combine
 //  file-scoped), hence the internal storage below.
 // ──────────────────────────────────────────────────────────────────────────────
 
+// Keeping state on one type keeps @MainActor mutation paths together
+// swiftlint:disable type_body_length
 @MainActor
 final class TransferCore: ObservableObject {
 
@@ -170,7 +175,7 @@ final class TransferCore: ObservableObject {
         nestedForwarding = [
             speechRecognizer.objectWillChange,
             voiceRecorder.objectWillChange,
-            voicePlayer.objectWillChange,
+            voicePlayer.objectWillChange
         ].map { publisher in
             publisher.sink { [weak self] _ in self?.objectWillChange.send() }
         }

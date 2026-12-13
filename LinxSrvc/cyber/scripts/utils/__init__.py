@@ -6,6 +6,8 @@ model_utils 依赖 torch，这里按需懒加载——只做数据处理（如 p
 """
 from .data_utils import clean_text, convert_raw_to_sharegpt
 
+# 模型符号由下方 __getattr__ 懒加载，避免纯数据处理路径依赖 torch
+# pylint: disable=undefined-all-variable
 __all__ = [
     'load_tokenizer',
     'load_base_model',

@@ -36,12 +36,24 @@ cyber/
 │       ├── ocr_utils.py          # 截图/PDF 文字抽取与角色判定（可选）
 │       ├── vision_ocr.swift      # macOS Vision OCR 后端（首次使用时编译）
 │       └── model_utils.py        # load_tokenizer / load_base_model / load_lora_model
+├── training.sh                   # 一键流程：数据导入 → 训练，infer 阶段单独推理
 ├── test.py                       # 自测脚本（python test.py --help）
 ├── requirements.txt              # 依赖库
 └── OLLAMA_TO_GUFF.md             # Ollama 模型转换详细指南
 ```
 
 ## 快速开始
+
+### 一键执行
+
+```bash
+./training.sh            # 导入聊天记录 → 训练（默认基座 0.5B）
+./training.sh infer      # 训练完成后交互式推理
+```
+
+脚本分 `all` / `data` / `train` / `infer` 四个阶段，默认 `all`。可用环境变量覆盖
+默认值：`CYBER_PYTHON`（Python 路径）、`CHAT_INPUT`（聊天导出目录）、
+`ME_NAME`（自己的昵称）、`CONFIG`（训练配置）。
 
 ### 1. 安装依赖
 
@@ -60,7 +72,7 @@ pip install -r requirements.txt
 对方: 随便
 ```
 
-转换成 ShareGPT 格式（`--input` 与 `--output` **都是必填参数**，少给会直接报 argparse 错误）：
+转换成 ShareGPT 格式（`--input` 与 `--output` **是必填参数**，少给会直接报 argparse 错误）：
 
 ```bash
 python scripts/prepare_data.py \
@@ -126,12 +138,16 @@ python scripts/import_chat.py --input chat/xjy --output corpus/raw/chat.txt --oc
 
 配置在 `params/training_config.yaml`：
 
-| 字段 | 当前值 | 说明 |
+| 字段 | 取值 | 说明 |
 |------|--------|------|
-| `model.local_model_path` | `~/.ollama/models/…/deepseek-r1/8b-…` | 存在时优先 |
-| `model.model_name` | `deepseek-ai/DeepSeek-R1-Distill-Llama-8B` | 缺失时从 HF 下载 |
+| `model.local_model_path` | `models/base_model/qwen2.5-0.5b-instruct` | 存在时优先 |
+| `model.model_name` | `Qwen/Qwen2.5-0.5B-Instruct` | 缺失时从 HF 下载 |
 | `model.load_in_4bit` | `false` | 显存紧张时改为 `true` |
 | `model.use_deepseek` | `false` | 需要 DeepSeek 官方实现时开启 |
+
+默认基座是 0.5B，适配 Jetson Orin 8GB 这类统一内存机器；显存更充裕时可换
+`Qwen2.5-1.5B-Instruct`，并同步修改上面两个路径。下载走
+`HF_ENDPOINT=https://hf-mirror.com`（脚本默认设置，可用同名环境变量覆盖）。
 
 已有本地 Ollama 模型可以先转成 HF 格式：
 
@@ -149,17 +165,22 @@ cat OLLAMA_TO_GUFF.md      # 完整参数说明
 ### 4. 开始训练
 
 ```bash
-python scripts/llm_train.py --config params/training_config.yaml
+./training.sh train
+# 展开后等价于：
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  /home/jetson/.venvs/cyber/bin/python scripts/llm_train.py \
+  --config params/training_config.yaml
 # 多卡时由 launcher 传入 --local_rank <n>
 ```
 
 关键训练参数（`params/training_config.yaml`）：
 
-- **data**：`max_seq_length 1024`、`num_workers 4`、`data_format sharegpt`、
+- **data**：`max_seq_length 256`、`num_workers 1`、`data_format sharegpt`、
   `human_role human` / `assistant_role gpt`
-- **training**：`epochs 10`、`batch_size 2`、`val_batch_size 4`、`lr 2e-4`、
-  `weight_decay 0.01`、`grad_clip 1.0`、`fp16 true`、`bf16 false`、
-  `early_stop_patience 3`、`save_interval 1`、`out_dir outputs`
+- **training**：`epochs 5`、`batch_size 2`、`val_batch_size 2`、
+  `gradient_accumulation_steps 4`、`lr 2e-4`、`weight_decay 0.01`、
+  `grad_clip 1.0`、`fp16 true`、`bf16 false`、`early_stop_patience 3`、
+  `save_interval 1`、`out_dir outputs`
 - **lora**：`r 16`、`lora_alpha 32`、`lora_dropout 0.05`，`target_modules` 为
   `q/k/v/o/gate/up/down_proj` 共 7 个
 - **scheduler**：`type linear`、`warmup_steps 100`
@@ -168,11 +189,12 @@ python scripts/llm_train.py --config params/training_config.yaml
 ### 5. 测试推理
 
 ```bash
+./training.sh infer
+# 展开后等价于：
 python scripts/inference.py \
-  --base_model /path/to/base_model \
+  --base_model models/base_model/qwen2.5-0.5b-instruct \
   --lora_path outputs/best_model \
-  --max_history 10 --max_new_tokens 512 \
-  --temperature 0.7 --top_p 0.9 --top_k 50
+  --max_new_tokens 64 --temperature 0.7
 # 显存不足时加 --load_in_4bit
 ```
 
@@ -204,6 +226,9 @@ python test.py --only 导入 OCR   # 多个关键字
 
 ## 配置建议
 
+- 本机用 `/home/jetson/.venvs/cyber` 的 Python；系统 Python 的 torch 不支持
+  Jetson GPU。脚本默认走该环境，可用 `CYBER_PYTHON` 覆盖。
+- 训练阶段脚本会设 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 降低内存碎片。
 - 显存不够就先降 `batch_size`，再考虑 `load_in_4bit: true`（BitsAndBytes 量化）。
 - 显卡支持 bfloat16 时可设 `bf16: true`；与 `fp16` 不必同时开。
 - `models/*`、`outputs`、`logs` 都被 `.gitignore` 忽略，仓库里只有配置与脚本；新环境要重新下载基座或执行第 3 步。

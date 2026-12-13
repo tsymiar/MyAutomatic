@@ -2,8 +2,8 @@
 data:
   train_path: "corpus/processed/train.txt"      # 训练数据文件
   val_path: "corpus/processed/check.txt"        # 验证数据文件
-  max_seq_length: 1024
-  num_workers: 4
+  max_seq_length: 256
+  num_workers: 1
   data_format: "sharegpt"                     # 可选: "raw", "sharegpt", "alpaca"
   # 若使用 sharegpt 格式，需要指定角色映射
   sharegpt:
@@ -13,9 +13,9 @@ data:
 # 模型配置
 model:
   # 方式1: 本地模型路径（优先）
-  local_model_path: "~/.ollama/models/manifests/registry.ollama.ai/library/deepseek-r1/8b-0528-qwen3-q4_K_M"
+  local_model_path: "models/base_model/qwen2.5-0.5b-instruct"
   # 方式2: HuggingFace模型名称（当local_model_path不存在时使用）
-  model_name: "deepseek-ai/DeepSeek-R1-Distill-Llama-8B"
+  model_name: "Qwen/Qwen2.5-0.5B-Instruct"
   # 分词器路径（默认与模型相同）
   tokenizer_path: null
   # 是否使用4bit量化（节省显存）
@@ -35,10 +35,10 @@ model:
 
 # 训练配置
 training:
-  epochs: 10
+  epochs: 5
   batch_size: 2                # 根据显存调整
-  val_batch_size: 4
-  gradient_accumulation_steps: 1  # 梯度累积步数
+  val_batch_size: 2
+  gradient_accumulation_steps: 4  # 梯度累积步数
   fp16: true                   # 混合精度
   bf16: false                  # 如果显卡支持bfloat16可开启
   grad_clip: 1.0

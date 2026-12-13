@@ -9,14 +9,15 @@ import hashlib
 import json
 import re
 import shutil
-import subprocess
+# 仅调用 tesseract、swiftc 等本机固定工具
+import subprocess  # nosec B404
 import sys
 import tempfile
 import zlib
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageOps, ImageStat
 
 DEFAULT_LANG = "chi_sim+eng"
 VISION_LANGS = ["zh-Hans", "en-US"]
@@ -24,6 +25,12 @@ CHUNK_HEIGHT = 4000
 CHUNK_OVERLAP = 150
 MIN_WIDTH = 1000
 MAX_PDF_PIXELS = 400_000_000
+
+
+def _run(args: List[str], **kwargs):
+    """执行本机白名单工具；命令由代码拼装，不接收外部传入的原始命令。"""
+    return subprocess.run(args, **kwargs)  # nosec B603
+
 
 Line = Tuple[str, int, int, int, int]  # text, left, top, right, bottom
 Page = Tuple[List[Line], int]          # 行列表, 图片宽度
@@ -79,8 +86,8 @@ def vision_binary() -> Optional[str]:
         return str(cache)
     cache.parent.mkdir(parents=True, exist_ok=True)
     print("首次使用 Vision OCR，正在编译（约 15 秒）...", file=sys.stderr)
-    result = subprocess.run([swiftc, "-O", "-o", str(cache), str(source)],
-                            capture_output=True, text=True, check=False)
+    result = _run([swiftc, "-O", "-o", str(cache), str(source)],
+                  capture_output=True, text=True, check=False)
     if result.returncode != 0 or not cache.exists():
         print(f"⚠ Vision OCR 编译失败，回退 tesseract: {result.stderr.strip()[:200]}", file=sys.stderr)
         return None
@@ -92,8 +99,8 @@ def available_langs() -> List[str]:
     if cmd is None:
         return []
     try:
-        out = subprocess.run([cmd, "--list-langs"], capture_output=True,
-                             encoding="utf-8", errors="replace", check=False)
+        out = _run([cmd, "--list-langs"], capture_output=True,
+                   encoding="utf-8", errors="replace", check=False)
     except OSError:
         return []
     return [ln.strip() for ln in out.stdout.splitlines()[1:] if ln.strip()]
@@ -122,9 +129,15 @@ def pick_lang(preferred: str = DEFAULT_LANG) -> Tuple[str, Optional[str]]:
 
 
 # ------------------ 图片预处理 ------------------
-def _prepare(image: Image.Image) -> Tuple[Image.Image, float]:
-    """灰度化并在分辨率过低时放大，提升小字识别率"""
+def _prepare(image: Image.Image, invert_dark: bool = False) -> Tuple[Image.Image, float]:
+    """灰度化、放大，深色底反相成浅底黑字，提升小字识别率
+
+    深色模式截图反相后更接近引擎训练时的浅底黑字，中文识别率明显提升；
+    Vision 对深色底本来就不敏感，因此只给 tesseract 打开 invert_dark。
+    """
     gray = image.convert("L")
+    if invert_dark and ImageStat.Stat(gray).mean[0] < 128:
+        gray = ImageOps.invert(gray)
     scale = 1.0
     if gray.width < MIN_WIDTH:
         scale = MIN_WIDTH / gray.width
@@ -144,8 +157,8 @@ def _iter_chunks(image: Image.Image):
 
 # ------------------ Vision 后端 ------------------
 def _vision_lines(chunk_path: Path, binary: str) -> List[Tuple[str, int, int, int, int]]:
-    out = subprocess.run([binary, str(chunk_path)], capture_output=True,
-                         encoding="utf-8", errors="replace", check=False)
+    out = _run([binary, str(chunk_path)], capture_output=True,
+               encoding="utf-8", errors="replace", check=False)
     if out.returncode != 0:
         raise RuntimeError(f"Vision OCR 失败: {out.stderr.strip()[:200]}")
     rows = []
@@ -178,8 +191,8 @@ def _run_tesseract(image_path: Path, lang: str) -> str:
     cmd = tesseract_cmd()
     if cmd is None:
         raise RuntimeError(f"未安装 tesseract。{install_hint()}")
-    out = subprocess.run([cmd, str(image_path), "stdout", "-l", lang, "--psm", "6", "tsv"],
-                         capture_output=True, encoding="utf-8", errors="replace", check=False)
+    out = _run([cmd, str(image_path), "stdout", "-l", lang, "--psm", "6", "tsv"],
+               capture_output=True, encoding="utf-8", errors="replace", check=False)
     if out.returncode != 0:
         raise RuntimeError(f"tesseract 执行失败: {out.stderr.strip()[:200]}")
     return out.stdout
@@ -245,7 +258,7 @@ def _dedupe(lines: List[Line]) -> List[Line]:
 
 
 def _ocr_page(image: Image.Image, lang: str, binary: Optional[str], tmp: Path) -> Page:
-    gray, scale = _prepare(image)
+    gray, scale = _prepare(image, invert_dark=binary is None)
     try:
         if binary is not None:
             lines = _vision_page(gray, scale, binary, tmp)
@@ -451,17 +464,17 @@ def pdf_to_images(pdf_path: Path, workdir: Path) -> Tuple[List[Image.Image], Opt
 
     pdftoppm = shutil.which("pdftoppm")
     if pdftoppm:
-        subprocess.run([pdftoppm, "-r", "200", "-png", str(pdf_path), str(workdir / "page")],
-                       capture_output=True, check=False)
+        _run([pdftoppm, "-r", "200", "-png", str(pdf_path), str(workdir / "page")],
+             capture_output=True, check=False)
         loaded = load("page*.png")
         if loaded:
             return loaded, None
 
     gs = shutil.which("gs")
     if gs:
-        subprocess.run([gs, "-q", "-dNOPAUSE", "-dSAFER", "-dBATCH", "-sDEVICE=png16m",
-                        "-r200", f"-sOutputFile={workdir / 'gs'}-%d.png", str(pdf_path)],
-                       capture_output=True, check=False)
+        _run([gs, "-q", "-dNOPAUSE", "-dSAFER", "-dBATCH", "-sDEVICE=png16m",
+              "-r200", f"-sOutputFile={workdir / 'gs'}-%d.png", str(pdf_path)],
+             capture_output=True, check=False)
         loaded = load("gs-*.png")
         if loaded:
             return loaded, None
@@ -469,8 +482,8 @@ def pdf_to_images(pdf_path: Path, workdir: Path) -> Tuple[List[Image.Image], Opt
     sips = shutil.which("sips")
     if sips:
         out = workdir / "page1.png"
-        subprocess.run([sips, "-s", "format", "png", str(pdf_path), "--out", str(out)],
-                       capture_output=True, check=False)
+        _run([sips, "-s", "format", "png", str(pdf_path), "--out", str(out)],
+             capture_output=True, check=False)
         if out.exists():
             return [Image.open(out)], "PDF 用 sips 整页渲染，超长截图可能因缩放导致识别率下降"
     return [], f"无法解析 PDF：内嵌位图不可用，且缺少 pdftoppm/gs。{install_hint()}"
