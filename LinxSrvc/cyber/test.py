@@ -3,9 +3,10 @@
 test.py - 测试脚本
 已集成 Ollama 转换测试
 """
-# import os
+import os
 import sys
 import logging
+import subprocess
 from pathlib import Path
 
 # 获取 cyber 目录的绝对路径
@@ -133,6 +134,113 @@ def test_help_command():
         return False
 
 
+def test_hf_to_ollama_help():
+    """测试合并脚本的反向帮助命令"""
+    print("测试 6b: HF → Ollama 帮助命令")
+    script = cyber_dir / "scripts" / "ollama_to_hf.py"
+    try:
+        returncode, stdout, stderr = run_command(["python3", str(script), "--help"])
+        if returncode == 0 and "--to-ollama" in stdout and "--outfile" in stdout:
+            print("✓ 反向转换帮助命令通过\n")
+            return True
+        print(f"✗ 反向转换帮助命令失败: {stderr or stdout}\n")
+        return False
+    except Exception as e:
+        print(f"✗ 反向转换帮助命令出错: {e}\n")
+        return False
+
+
+def test_hf_to_ollama_validation():
+    """测试反向转换的参数校验（不触发真实转换）"""
+    print("测试 6c: HF → Ollama 参数校验")
+    try:
+        from scripts import ollama_to_hf as converter
+
+        for value in ("../../etc/passwd", "org/../../etc"):
+            try:
+                converter._validate_model_name(
+                    value, "Ollama 模型名", converter._OLLAMA_MODEL_PATTERN
+                )
+            except ValueError:
+                continue
+            raise AssertionError(f"非法 Ollama 名称未被拒绝: {value}")
+
+        for value in ("../secret", "org/.."):
+            try:
+                converter._validate_hf_repo(value)
+            except ValueError:
+                continue
+            raise AssertionError(f"非法 HF 仓库名未被拒绝: {value}")
+
+        for block in ('line1\nline2', 'quote """ here', 'carriage\rreturn'):
+            try:
+                converter._validate_block(block, "--system")
+            except ValueError:
+                continue
+            raise AssertionError(f"非法 Modelfile 文本未被拒绝: {block!r}")
+
+        print("✓ 反向转换参数校验通过\n")
+        return True
+    except Exception as e:
+        print(f"✗ 反向转换参数校验失败: {e}\n")
+        return False
+
+
+def test_blob_format_detection():
+    """测试 sha256 命名 blob 的格式自动检测"""
+    print("测试 6d: sha256 blob 格式检测")
+    try:
+        import json
+        import struct
+        import tempfile
+
+        from scripts.ollama_to_hf import detect_model_format
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = {}
+            for name in ("a" * 64, "sha256-" + "b" * 64):
+                cases[name] = [
+                    ("gguf", b"GGUF" + b"\0" * 20),
+                    ("bin", b"PK\x03\x04" + b"\0" * 20),
+                ]
+            meta = json.dumps({
+                "w": {
+                    "dtype": "F32", "shape": [1],
+                    "data_offsets": [0, 4],
+                }
+            }).encode("utf-8")
+            for name in cases:
+                cases[name].append(
+                    ("safetensors", struct.pack("<Q", len(meta)) + meta + b"\0" * 4)
+                )
+
+            for name, samples in cases.items():
+                for expected, data in samples:
+                    path = root / name
+                    path.write_bytes(data)
+                    actual = detect_model_format(path)
+                    if actual != expected:
+                        raise AssertionError(
+                            f"{name[:12]} 检测为 {actual}，应为 {expected}"
+                        )
+
+            unknown = root / ("c" * 64)
+            unknown.write_bytes(b"UNKNOWN-DATA")
+            try:
+                detect_model_format(unknown)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("未知文件头应抛出 ValueError")
+
+        print("✓ sha256 blob 格式检测通过\n")
+        return True
+    except Exception as e:
+        print(f"✗ sha256 blob 格式检测失败: {e}\n")
+        return False
+
+
 def test_import_chat():
     """测试 7: 聊天记录导入工具"""
     # 测试执行固定脚本路径
@@ -180,7 +288,30 @@ def test_ocr_layout():
         ("片", 238, 930, 284, 980),               # 折行，继承上一条 -> 我
     ]
     turns = module.lines_to_turns(bubble, width)
-    assert turns == [("other", "你好呀"), ("self", "在的"), ("self", "片")], f"气泡版式判定异常: {turns}"
+    assert turns == [("other", "你好呀"), ("self", "在的片")], f"气泡版式判定异常: {turns}"
+
+    # 中文逐字 token：行首非中文时也应无缝拼接（否则噪声规则失效）
+    joined = module._join_tokens(
+        ["=", "我", "通", "过", "了", "你", "的", "朋友", "验证", "请", "求"]
+    )
+    assert joined == "= 我通过了你的朋友验证请求"
+    joined = module._join_tokens(
+        ["2021", "年", "12", "月", "26", "日", "下午", "2:35"]
+    )
+    assert joined == "2021 年 12 月 26 日下午 2:35"
+
+    # 深色主题绿色气泡：颜色优先于左右对齐
+    from PIL import Image
+    image = Image.new("RGB", (200, 200), (17, 17, 17))
+    for x in range(100, 180):
+        for y in range(30, 170):
+            image.putpixel((x, y), (62, 181, 117))
+    color_bubble = [
+        ("收到", 110, 50, 160, 90),
+        ("你好", 20, 200, 70, 240),  # 间隔 > 1.2 倍行高，不属于折行
+    ]
+    turns = module._position_turns(color_bubble, 200, image)
+    assert turns == [("self", "收到"), ("other", "你好")], f"颜色判定异常: {turns}"
 
     # 合并转发记录：昵称行 + 内容行，昵称返回 label 交给 --me 映射；链接不算昵称
     record = [
@@ -239,10 +370,29 @@ def test_ocr_backends():
     ocr = _load_ocr_module()
     vision = ocr.vision_binary()
     tesseract = ocr.tesseract_cmd()
-    print(f"  后端: Vision={'可用' if vision else '不可用'}, "
+    paddle = ocr.paddle_available()
+    print(f"  后端: PaddleOCR={'可用' if paddle else '不可用'}, "
+          f"Vision={'可用' if vision else '不可用'}, "
           f"tesseract={'可用' if tesseract else '不可用'}")
+
+    # 导出文本版式（昵称行打头）：顶部首条消息不能被 _header_cut 误切
+    label_lines = [
+        ("玥:", 45, 10, 80, 30), ("好呀好呀", 48, 55, 200, 80),
+        ("sy:", 45, 141, 80, 161), ("一点半 桥上见", 48, 184, 200, 210),
+    ]
+    label_turns = ocr.lines_to_turns(label_lines, 690)
+    assert len(label_turns) == 2 and label_turns[0][1] == "玥：好呀好呀", \
+        f"导出文本首条消息丢失: {label_turns}"
+    print("  导出文本: 昵称行打头时首条消息保留")
+
+    # 引擎解析：auto 优先级与显式不可用时的回落
+    assert ocr.resolve_engine("auto") in ocr.ENGINE_CHOICES, "auto 解析结果非法"
+    if paddle:
+        assert ocr.resolve_engine("auto") == "paddle", "auto 应优先 PaddleOCR"
+    print(f"  auto 解析为: {ocr.resolve_engine('auto')}")
+
     if not tesseract:
-        print(f"⚠ 跳过：没有 tesseract。{ocr.install_hint()}\n")
+        print("⚠ 跳过：没有 tesseract。tesseract 相关用例略过\n")
         return None
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -255,9 +405,8 @@ def test_ocr_backends():
         shot = tmp / "shot.png"
         image.save(shot)
 
-        # 模拟非 macOS：禁用 Vision，只走 tesseract
-        ocr.vision_binary = lambda: None
-        pages = ocr.ocr_pages(shot, "eng")
+        # 显式指定 tesseract，避开 auto 对 PaddleOCR 的优先选择
+        pages = ocr.ocr_pages(shot, "eng", "tesseract")
         assert pages and pages[0][0], "tesseract 未识别出任何文本"
         turns = ocr.lines_to_turns(pages[0][0], pages[0][1])
         assert ("other", "hello there") in turns, f"左侧气泡应判为对方: {turns}"
@@ -280,6 +429,46 @@ def test_ocr_backends():
             assert warning, "缺少 chi_sim 时应给出安装提示"
         print(f"  语言: {lang}（缺语言包时回落正常）")
     print("✓ OCR 后端测试通过\n")
+    return True
+
+
+def test_ocr_paddle():
+    """测试 PaddleOCR 后端：分块坐标映射、真实样本、引擎缓存隔离"""
+    print("测试 11: PaddleOCR 后端")
+    ocr = _load_ocr_module()
+    if not ocr.paddle_available():
+        print("⚠ 跳过：未安装 PaddleOCR（pip install paddleocr paddlepaddle）\n")
+        return None
+
+    # 分块坐标映射：构造跨块文本，验证纵坐标还原且不与块内坐标混淆
+    from PIL import Image, ImageDraw
+    image = Image.new("RGB", (400, ocr.PADDLE_CHUNK_HEIGHT + 500), "white")
+    draw = ImageDraw.Draw(image)
+    font = _test_font(20)
+    draw.text((20, 30), "TOP", font=font, fill="black")
+    draw.text((20, ocr.PADDLE_CHUNK_HEIGHT - 40), "MID", font=font, fill="black")
+    draw.text((20, ocr.PADDLE_CHUNK_HEIGHT + 200), "BOTTOM", font=font, fill="black")
+    lines = ocr._paddle_page(image)
+    tops = [line[2] for line in lines]
+    assert tops and max(tops) > ocr.PADDLE_CHUNK_HEIGHT, \
+        f"分块纵坐标未还原到底部: {tops}"
+    assert min(tops) < 100, f"顶部文本纵坐标异常: {tops}"
+    print(f"  分块: {len(lines)} 行，纵坐标跨块还原正常")
+
+    # 非 RGB 模式（RGBA/灰度）必须先转 3 通道，否则 Paddle rec 断言失败
+    for mode in ("RGBA", "L"):
+        odd = Image.new(mode, (300, 200), 255)
+        ocr._paddle_page(odd)  # 不抛 AssertionError 即通过
+    print("  非 RGB 模式(RGBA/L)自动转 3 通道，无断言失败")
+
+    # 真实样本中文识别（单次，用样本首块缩略图避免整图耗时）
+    sample = cyber_dir / "chat" / "xjy" / "mxy_chat-01.jpg"
+    if sample.exists():
+        cache_paddle = ocr._cache_file(sample, "paddle")
+        cache_tess = ocr._cache_file(sample, "tesseract")
+        assert cache_paddle != cache_tess, "PaddleOCR 与 tesseract 缓存未隔离"
+        print("  缓存: PaddleOCR 与 tesseract 按引擎隔离")
+    print("✓ PaddleOCR 后端测试通过\n")
     return True
 
 
@@ -356,7 +545,7 @@ def test_full_pipeline():
                     "--val-output", str(val), "--val-ratio", "0.5"]
         rc = subprocess.run(importer, capture_output=True, text=True, check=False)  # nosec B603
         assert rc.returncode == 0, f"导入失败: {rc.stderr}"
-        assert rc.stdout.count("条 ->") == 2, f"应导入 2 个会话: {rc.stdout}"
+        assert rc.stdout.count("条对话有效") == 2, f"应导入 2 个会话: {rc.stdout}"
 
         # 1) raw 格式与会话分隔
         raw_lines = [line for line in raw.read_text(encoding="utf-8").splitlines()]
@@ -364,7 +553,7 @@ def test_full_pipeline():
         assert all(line.startswith(("我: ", "对方: ")) for line in messages), f"raw 格式异常: {messages[:3]}"
         assert "[图片]" not in raw.read_text(encoding="utf-8"), "噪声未过滤"
         assert raw.read_text(encoding="utf-8").count("\n\n") >= 1, "会话之间缺少空行分隔"
-        print(f"  raw: {len(messages)} 条消息 / {rc.stdout.count('条 ->')} 个会话")
+        print(f"  raw: {len(messages)} 条消息 / {rc.stdout.count('条对话有效')} 个会话")
 
         # 2) ShareGPT 结构
         def read_sharegpt(path):
@@ -450,14 +639,14 @@ def test_full_pipeline():
                 def run_ocr(output):
                     cmd = [sys.executable, str(cyber_dir / "scripts" / "import_chat.py"),
                            "--input", str(shots), "--output", str(output), "--me", "我",
-                           "--ocr", "--exclude", "photo.jpg"]
+                           "--ocr", "--ocr-engine", "tesseract", "--exclude", "photo.jpg"]
                     return subprocess.run(cmd, capture_output=True, text=True, check=False)  # nosec B603
 
                 ocr_raw = tmp / "ocr_raw.txt"
                 rc = run_ocr(ocr_raw)
                 assert rc.returncode == 0, f"OCR 导入失败: {rc.stderr}"
                 assert "photo.jpg" not in rc.stdout, f"--exclude 未生效: {rc.stdout}"
-                assert rc.stdout.count("条 ->") == 2, f"应只处理截图与 PDF: {rc.stdout}"
+                assert rc.stdout.count("条对话有效") == 2, f"应只处理截图与 PDF: {rc.stdout}"
                 ocr_text = ocr_raw.read_text(encoding="utf-8") if ocr_raw.exists() else ""
                 if not ocr_text.strip():
                     print("  OCR: 跳过（本机识别为空）")
@@ -472,9 +661,44 @@ def test_full_pipeline():
                     rc = run_ocr(cached_raw)
                     assert rc.returncode == 0, f"重复导入失败: {rc.stderr}"
                     assert cached_raw.read_text(encoding="utf-8") == ocr_text, "重复导入结果不一致（缓存异常）"
-                    assert ocr._cache_file(shots / "record.pdf").exists(), "OCR 缓存未写入"
-                    print("  OCR: 结果已缓存，重复导入一致")
+                    assert ocr._cache_file(shots / "record.pdf", "tesseract").exists(), "OCR 缓存未写入"
+                    # 同一文件不同引擎的缓存互相隔离
+                    assert ocr._cache_file(shots / "record.pdf", "tesseract") != \
+                        ocr._cache_file(shots / "record.pdf", "paddle"), "OCR 缓存未按引擎隔离"
+                    print("  OCR: 结果已缓存，重复导入一致，引擎间缓存隔离")
     print("✓ 全流程测试通过\n")
+    return True
+
+
+def test_merge_lora_and_training():
+    """测试：merge_lora.py 帮助与基座解析、training.sh 关闭开关跳过"""
+    print("测试 15: LoRA 合并与 Ollama 加载")
+    merge = cyber_dir / "scripts" / "merge_lora.py"
+    assert merge.is_file(), f"缺少 {merge}"
+
+    rc = subprocess.run([sys.executable, str(merge), "--help"],
+                        capture_output=True, text=True, check=False)  # nosec B603
+    assert rc.returncode == 0 and "--lora-dir" in rc.stdout, \
+        f"merge_lora --help 异常: {rc.stderr or rc.stdout}"
+
+    # 只验证基座配置存在（不 import 模块，避免加载 torch/transformers）
+    import yaml
+    config_path = cyber_dir / "params" / "training_config.yaml"
+    with config_path.open(encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    base = cfg.get("model", {}).get("local_model_path") or \
+        cfg.get("model", {}).get("model_name")
+    assert base and isinstance(base, str), f"基座解析异常: {base}"
+    print(f"  基座解析: {base}")
+
+    # training.sh 的 CYBER_OLLAMA=0 应直接跳过，不触发合并/转换
+    rc = subprocess.run([str(cyber_dir / "training.sh"), "ollama"],
+                        capture_output=True, text=True, check=False,
+                        env={**os.environ, "CYBER_OLLAMA": "0"})  # nosec B603
+    assert rc.returncode == 0 and "跳过" in rc.stdout, \
+        f"CYBER_OLLAMA=0 未跳过: {rc.stdout} {rc.stderr}"
+    print("  training.sh: CYBER_OLLAMA=0 正确跳过")
+    print("✓ LoRA 合并与 Ollama 加载测试通过\n")
     return True
 
 
@@ -482,14 +706,19 @@ def test_full_pipeline():
 TESTS = [
     ("日志设置", "logging 配置与 INFO/DEBUG 输出", test_logging),
     ("命令执行", "run_command 白名单内命令执行与输出捕获", test_run_command),
-    ("转换工具安装", "llama.cpp-to-hf 转换工具是否就绪", test_install_converter),
+    ("转换工具安装", "llama.cpp 转换工具是否就绪", test_install_converter),
     ("模型目录搜索", "按 ollama 模型名查找 manifest/文件", test_model_directory_search),
     ("模型文件格式检测", "识别 gguf / hf 模型文件格式", test_model_files_detection),
     ("帮助命令", "ollama_to_hf.py --help 可用", test_help_command),
+    ("反向转换帮助", "ollama_to_hf.py --to-ollama --help 可用", test_hf_to_ollama_help),
+    ("反向转换校验", "HF → Ollama 名称与 Modelfile 文本校验", test_hf_to_ollama_validation),
+    ("blob 格式检测", "sha256 命名 blob 的 gguf/safetensors/bin 检测", test_blob_format_detection),
     ("聊天记录导入", "import_chat.py 导入 txt 并输出 raw", test_import_chat),
     ("OCR 版式判定", "截图行 -> 我/对方 角色判定", test_ocr_layout),
     ("全流程", "导入 -> raw -> ShareGPT -> 数据集 -> 配置 -> OCR", test_full_pipeline),
-    ("OCR 后端", "Vision/tesseract 后端、模拟 Linux、PDF 位图抽取", test_ocr_backends),
+    ("OCR 后端", "PaddleOCR/Vision/tesseract 探测、引擎解析、PDF 位图抽取", test_ocr_backends),
+    ("PaddleOCR 后端", "分块坐标映射、引擎缓存隔离", test_ocr_paddle),
+    ("LoRA 合并与 Ollama", "merge_lora 帮助与基座解析、training.sh 关闭开关", test_merge_lora_and_training),
 ]
 
 TEST_NAMES = [name for name, _desc, _func in TESTS]

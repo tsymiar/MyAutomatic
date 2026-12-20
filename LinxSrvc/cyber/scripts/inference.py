@@ -5,12 +5,10 @@ import os
 import argparse
 import torch
 
-# 设置项目路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.utils.model_utils import load_lora_model
 
 def validate_history(history):
-    """验证历史对话格式"""
     if not isinstance(history, list):
         raise ValueError("history 必须是列表")
     for turn in history:
@@ -20,7 +18,6 @@ def validate_history(history):
             raise ValueError("history 元素必须包含 'user' 和 'assistant' 字段")
 
 def validate_generation_params(max_new_tokens, temperature, top_p, repetition_penalty):
-    """验证生成参数的有效性"""
     if max_new_tokens <= 0:
         raise ValueError("max_new_tokens 必须大于 0")
     if max_new_tokens > 4096:
@@ -38,12 +35,9 @@ def validate_generation_params(max_new_tokens, temperature, top_p, repetition_pe
         raise ValueError("repetition_penalty 必须大于等于 1.0")
 
 def clean_response(response):
-    """清理模型响应，去除多余的空白和换行"""
     response = response.strip()
-    # 去除开头的换行符
     while response.startswith('\n'):
         response = response[1:]
-    # 去除结尾的换行符
     while response.endswith('\n'):
         response = response[:-1]
     return response
@@ -51,8 +45,6 @@ def clean_response(response):
 def chat(model, tokenizer, message, history=None, max_new_tokens=512, temperature=0.7,
          top_p=0.9, max_history_len=10, repetition_penalty=1.0, top_k=50):
     """
-    与模型进行对话
-
     Args:
         model: 加载的语言模型
         tokenizer: 对应的tokenizer
@@ -68,7 +60,6 @@ def chat(model, tokenizer, message, history=None, max_new_tokens=512, temperatur
     Returns:
         模型响应文本
     """
-    # 参数验证
     if not message or not message.strip():
         raise ValueError("消息不能为空")
 
@@ -83,7 +74,6 @@ def chat(model, tokenizer, message, history=None, max_new_tokens=512, temperatur
     if len(history) > max_history_len:
         history = history[-max_history_len:]
 
-    # 构建prompt
     prompt = ""
     for turn in history:
         prompt += f"User: {turn['user']}\nAssistant: {turn['assistant']}\n"
@@ -92,13 +82,11 @@ def chat(model, tokenizer, message, history=None, max_new_tokens=512, temperatur
     try:
         inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
 
-        # 设置生成参数
         generation_kwargs = {
             "max_new_tokens": max_new_tokens,
             "pad_token_id": tokenizer.eos_token_id,
         }
 
-        # 采样参数
         if temperature > 0:
             generation_kwargs.update({
                 "temperature": temperature,
@@ -108,7 +96,6 @@ def chat(model, tokenizer, message, history=None, max_new_tokens=512, temperatur
                 "repetition_penalty": repetition_penalty,
             })
         else:
-            # 贪婪解码
             generation_kwargs["do_sample"] = False
 
         outputs = model.generate(**inputs, **generation_kwargs)
@@ -138,7 +125,6 @@ def build_cli_parser():
 
 
 def report_environment():
-    """打印 CUDA 环境信息"""
     if torch.cuda.is_available():
         print(f"✓ 检测到CUDA设备: {torch.cuda.get_device_name(0)}")
         print(f"  显存: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB")
@@ -208,7 +194,6 @@ if __name__ == "__main__":
 
     report_environment()
 
-    # 加载模型
     try:
         print("正在加载模型...")
         model, tokenizer = load_lora_model(args.base_model, args.lora_path, args.load_in_4bit)

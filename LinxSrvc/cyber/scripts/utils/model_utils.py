@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # scripts/utils/model_utils.py
-"""模型加载和处理工具函数"""
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from peft import PeftModel
@@ -38,8 +37,7 @@ def load_base_model(model_path, load_in_4bit=False, torch_dtype=torch.float16):
             # 4bit 权重只能由 accelerate 放置
             model_kwargs["device_map"] = "auto"
         elif torch.cuda.is_available():
-            # 普通精度直接落到单卡：device_map="auto" 会残留 meta 权重，
-            # LoRA 反向时报「expected device meta」，而先建 CPU 模型再搬卡会翻倍占内存
+            # 直接落到单卡，避免 meta 权重导致 LoRA 反向失败与额外内存占用
             model_kwargs["device_map"] = "cuda"
             model_kwargs["low_cpu_mem_usage"] = True
 
@@ -48,7 +46,6 @@ def load_base_model(model_path, load_in_4bit=False, torch_dtype=torch.float16):
             **model_kwargs
         )
 
-        # 设置模型为评估模式
         model.eval()
 
         return model
@@ -63,13 +60,10 @@ def load_base_model(model_path, load_in_4bit=False, torch_dtype=torch.float16):
 
 
 def load_lora_model(base_model_path, lora_path=None, load_in_4bit=False):
-    # 加载 tokenizer
     tokenizer = load_tokenizer(base_model_path)
 
-    # 加载基础模型
     model = load_base_model(base_model_path, load_in_4bit=load_in_4bit)
 
-    # 如果有 LoRA 权重，加载它们
     if lora_path is not None:
             try:
                 model = PeftModel.from_pretrained(
@@ -83,7 +77,6 @@ def load_lora_model(base_model_path, lora_path=None, load_in_4bit=False):
                     model = model.merge_and_unload()
                     model.eval()  # 合并后确保模型处于评估模式
                 except ValueError:
-                    # 如果模型不支持合并，则继续使用原始 PEFT 模型
                     model.eval()
                 except Exception as e:
                     raise RuntimeError(f"合并 LoRA 权重失败: {e}") from e

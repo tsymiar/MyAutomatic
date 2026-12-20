@@ -2,23 +2,21 @@
 # scripts/import_chat.py
 """把第三方导出的聊天记录转换成项目需要的格式。
 
-支持的输入（自动识别，也可用 --format 强制指定）：
+输入自动识别，也可用 --format 指定：
     plain    每行「昵称: 内容」的纯文本
-    wechat   微信导出 txt：时间行 + 消息行（消息可跨多行）
+    wechat   微信导出 txt：时间行 + 消息行，消息可跨多行
     qq       QQ 导出 txt：时间行「时间 昵称(QQ号)」+ 消息行
-    csv      CSV/TSV：含时间/发送者/内容三列（列名自动匹配）
-    json     JSON 数组或 JSONL：含时间/发送者/内容字段，或 role/content 结构
+    csv      CSV/TSV：时间/发送者/内容三列，列名自动匹配
+    json     JSON 数组或 JSONL：时间/发送者/内容字段，或 role/content 结构
 
-输出：
-    默认写 corpus/raw/chat.txt（每行「我: …」或「对方: …」）
-    加 --sharegpt 时额外生成 ShareGPT JSONL 训练集/验证集
+输出 corpus/raw/chat.txt（每行「我: …」或「对方: …」），
+加 --sharegpt 时另生成 ShareGPT JSONL 训练集/验证集。
+用 --me 指定自己，其余发言者归为「对方」。
 
 示例：
     python scripts/import_chat.py --input ~/Downloads/xjy --output corpus/raw/chat.txt \\
         --me 我的昵称,我的备注 --sharegpt
 
-说明：只需用 --me 指定自己，对方不需要指定——除 --me 匹配到的昵称外，
-其余发言者一律归为「对方」（群里多人同样处理）。
 """
 import argparse
 import csv
@@ -73,6 +71,8 @@ NOISE_PATTERNS = [
     r"正在输入", r"以下为新消息", r"查看更多消息", r"长按识别",
     r"当前版本不支持该消息类型", r"当前版本不支持此类型", r"请及时更新到最新版本",
     r"来自微信收藏", r"^(微信|收藏)$",
+    r"^[=~^│|═—\-]\s*(红包|图片|视频|语音|表情|位置|名片|文件)$",
+    r"^[=~^│|═—\-]\s*[A-Za-z0-9 .:·]{1,8}$",
 ]
 
 TIME_KEYS = ("时间", "time", "createtime", "strtime", "msgtime", "date", "发送时间", "日期")
@@ -150,9 +150,7 @@ def parse_plain(text: str) -> List[Msg]:
 
 
 def parse_timestamped(text: str) -> List[Msg]:
-    """微信/QQ 导出：时间行开启一条消息，后续行拼接到该消息
-
-    兼容两种结尾写法：`时间  昵称` 与 `时间  昵称:`（导出工具常带尾冒号）。
+    """微信/QQ 导出：兼容写法：`时间  昵称` 与 `时间  昵称:`（导出工具常带尾冒号）。
     """
     msgs: List[Msg] = []
     for line in text.splitlines():
@@ -283,11 +281,7 @@ PARSERS = {
 
 
 def parse_file(path: Path, forced_format: str = "auto", sort_time: bool = True) -> List[Msg]:
-    """读一个文件并解析，返回原始消息列表
-
-    导出工具常把记录倒序落盘（新 -> 旧），默认按时间戳升序还原对话顺序；
-    缺少时间戳的文件保持原有顺序。
-    """
+    """读一个文件并解析；导出倒序时默认按时间戳升序还原对话"""
     text = read_text(path)
     if text is None or not text.strip():
         return []
@@ -409,25 +403,33 @@ def collect_files(input_path: Path, with_ocr: bool = False,
     return files
 
 
-def _ocr_msgs(path: Path, lang: str) -> List[Msg]:
-    """截图/PDF -> 消息：按位置判定角色，逐行输出后由 normalize 合并同角色连续行"""
+def _ocr_msgs(path: Path, lang: str, engine: str) -> List[Msg]:
+    """截图/PDF -> 消息：按气泡颜色/位置判定角色，逐行输出后由 normalize 合并"""
     ocr = _load_ocr_utils()
     msgs: List[Msg] = []
-    for lines, width in ocr.ocr_pages(path, lang):
-        for role, text in ocr.lines_to_turns(lines, width):
+    pages = ocr.ocr_pages(path, lang, engine)
+    image = None
+    if path.suffix.lower() in IMAGE_SUFFIXES:
+        from PIL import Image
+        image = Image.open(path).convert("RGB")
+    for lines, width in pages:
+        for role, text in ocr.lines_to_turns(lines, width, image):
             if role == ocr.LABEL_ROLE:
                 speaker, _, content = text.partition("：")
                 msgs.append(Msg(speaker.strip(), content))
                 continue
             msgs.append(Msg("我" if role == SELF else "对方", text))
+    if image is not None:
+        image.close()
     return msgs
 
 
-def parse_any(path: Path, forced_format: str, sort_time: bool, ocr_lang: str) -> List[Msg]:
+def parse_any(path: Path, forced_format: str, sort_time: bool, ocr_lang: str,
+              ocr_engine: str = "auto") -> List[Msg]:
     """按扩展名分派：图片/PDF 走 OCR，其余走文本解析"""
     suffix = path.suffix.lower()
     if suffix in IMAGE_SUFFIXES or suffix in PDF_SUFFIXES:
-        return _ocr_msgs(path, ocr_lang)
+        return _ocr_msgs(path, ocr_lang, ocr_engine)
     return parse_file(path, forced_format, sort_time)
 
 
@@ -454,9 +456,12 @@ def main() -> int:
     parser.add_argument("--val-ratio", type=float, default=0.1, help="验证集比例")
     parser.add_argument("--dry-run", action="store_true", help="只解析统计，不写文件")
     parser.add_argument("--ocr", action="store_true",
-                        help="同时导入截图(.png/.jpg)与 PDF（macOS 用自带的 Vision，其他平台用 tesseract）")
+                        help="同时导入截图(.png/.jpg)与 PDF")
+    parser.add_argument("--ocr-engine", default="auto", choices=["auto", "paddle", "vision", "tesseract"],
+                        help="OCR 后端：auto（默认，优先 PaddleOCR，其次 Vision/tesseract）"
+                             "/paddle/vision/tesseract")
     parser.add_argument("--ocr-lang", default="chi_sim+eng",
-                        help="tesseract 语言包（默认 chi_sim+eng，macOS Vision 下忽略）")
+                        help="tesseract 语言包（默认 chi_sim+eng，PaddleOCR/Vision 下忽略）")
     parser.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                         help="跳过匹配的文件名，支持 * ? 通配，可多次指定（如 --exclude '①*'）")
     args = parser.parse_args()
@@ -471,17 +476,27 @@ def main() -> int:
         return 1
 
     ocr_lang = args.ocr_lang
+    ocr_engine = args.ocr_engine
     if args.ocr:
-        ocr_lang, warning = _load_ocr_utils().pick_lang(args.ocr_lang)
-        if warning:
-            print(f"⚠ {warning}（实际使用: {ocr_lang}）", file=sys.stderr)
+        helper = _load_ocr_utils()
+        if ocr_engine == "paddle" and not helper.paddle_available():
+            print("⚠ 未安装 PaddleOCR，回退到 auto 选择可用后端", file=sys.stderr)
+            ocr_engine = "auto"
+        resolved = helper.resolve_engine(ocr_engine)
+        if resolved == "tesseract":
+            ocr_lang, warning = helper.pick_lang(args.ocr_lang)
+            if warning:
+                print(f"⚠ {warning}（实际使用: {ocr_lang}）", file=sys.stderr)
+        if ocr_engine != "auto" and resolved != ocr_engine:
+            print(f"⚠ {ocr_engine} 不可用，实际使用 {resolved}", file=sys.stderr)
 
     me_names = [name.strip() for name in args.me.replace("，", ",").split(",") if name.strip()]
     sessions: List[List[Msg]] = []
     speakers: Dict[str, int] = {}
-    for path in files:
+    for index, path in enumerate(files, 1):
+        print(f"[{index}/{len(files)}] 处理 {path.name}", file=sys.stderr, flush=True)
         try:
-            msgs = parse_any(path, args.format, args.sort_time, ocr_lang)
+            msgs = parse_any(path, args.format, args.sort_time, ocr_lang, ocr_engine)
         except RuntimeError as e:
             print(f"⚠ {path.name}: {e}", file=sys.stderr)
             continue
@@ -492,10 +507,17 @@ def main() -> int:
             speakers[msg.speaker] = speakers.get(msg.speaker, 0) + 1
         session = normalize(msgs, me_names, drop_noise=not args.keep_noise)
         if len(session) < 2 or len({msg.role for msg in session}) < 2:
-            print(f"  跳过（不是对话，无法配对）: {path.name}")
+            # 合并转发截图常有多个昵称，没指定 --me 时全部归入一方会配对失败
+            label_speakers = {msg.speaker for msg in msgs}
+            if len(label_speakers) > 2 and not me_names:
+                top = sorted(label_speakers)[:6]
+                print(f"  跳过（不是对话，无法配对）: {path.name}；"
+                      f"若为转发截图，请用 --me 指定自己（候选: {', '.join(top)}）")
+            else:
+                print(f"  跳过（不是对话，无法配对）: {path.name}")
             continue
         sessions.append(session)
-        print(f"  {path.name}: {len(msgs)} 条 -> {len(session)} 条有效")
+        print(f"  {path.name}: {len(msgs)} -> {len(session)} 条对话有效")
 
     if not sessions:
         print("✗ 没有任何有效消息，请检查 --format / --me 是否正确", file=sys.stderr)
@@ -521,4 +543,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n⚠ 已中断（Ctrl+C），未写入未完成的结果", file=sys.stderr)
+        sys.exit(130)

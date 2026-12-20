@@ -4,3 +4,4 @@ models/*
 outputs
 logs
 chat/
+corpus/**/*.txt

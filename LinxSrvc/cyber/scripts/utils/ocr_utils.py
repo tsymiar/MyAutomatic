@@ -1,18 +1,22 @@
 # scripts/utils/ocr_utils.py
 """截图 / PDF 文字抽取（可选）。
 
-后端：macOS Vision（需 swiftc）优先，其余平台用 tesseract。
-角色按对齐推断：靠右 = 我，靠左 = 对方；时间戳、系统提示会被过滤。
+后端：PaddleOCR（中文效果最好）、macOS Vision（需 swiftc）、tesseract。
+角色按气泡颜色或对齐推断：靠右 = 我，靠左 = 对方；时间戳、系统提示会被过滤。
 PDF 优先抽内嵌位图（跨平台），否则 pdftoppm / gs / sips 渲染。
 """
 import hashlib
+import importlib
 import json
+import logging
+import os
 import re
 import shutil
 # 仅调用 tesseract、swiftc 等本机固定工具
 import subprocess  # nosec B404
 import sys
 import tempfile
+import warnings
 import zlib
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -23,8 +27,19 @@ DEFAULT_LANG = "chi_sim+eng"
 VISION_LANGS = ["zh-Hans", "en-US"]
 CHUNK_HEIGHT = 4000
 CHUNK_OVERLAP = 150
-MIN_WIDTH = 1000
+MIN_WIDTH = 2000
 MAX_PDF_PIXELS = 400_000_000
+# 分块识别，避免超长图触发 Paddle 的 max_side_limit
+PADDLE_CHUNK_HEIGHT = 1200
+PADDLE_CHUNK_OVERLAP = 100
+# 缓存格式或引擎变更时递增，避免复用不兼容结果
+CACHE_VERSION = "v3"
+ENGINE_AUTO = "auto"
+ENGINE_PADDLE = "paddle"
+ENGINE_VISION = "vision"
+ENGINE_TESSERACT = "tesseract"
+ENGINE_CHOICES = [ENGINE_AUTO, ENGINE_PADDLE, ENGINE_VISION, ENGINE_TESSERACT]
+_PADDLE_OCR = None
 
 
 def _run(args: List[str], **kwargs):
@@ -51,15 +66,53 @@ META_PATTERNS = [
 
 # ------------------ 后端探测 ------------------
 def install_hint() -> str:
-    """按平台给出 OCR 依赖安装提示"""
     if sys.platform == "darwin":
         return ("macOS：xcode-select --install 用系统 Vision（推荐），"
                 "或 brew install tesseract tesseract-lang；PDF 渲染另装 brew install poppler")
     if sys.platform.startswith("linux"):
         return ("Linux：sudo apt install tesseract-ocr tesseract-ocr-chi-sim poppler-utils"
-                "（Arch: pacman -S tesseract tesseract-data-chi_sim poppler）")
+                "（Arch: pacman -S tesseract tesseract-data-chi_sim poppler）；"
+                "PaddleOCR 见 pip install paddleocr")
     return ("其他平台：安装 tesseract 并配置 TESSDATA_PREFIX，"
             "PDF 渲染需 poppler（pdftoppm）或 ghostscript（gs）")
+
+
+def _import_paddle(name: str):
+    """导入 paddle，只屏蔽 ccache 提示，保留其余告警"""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="No ccache found", category=UserWarning)
+        return importlib.import_module(name)
+
+
+def paddle_available() -> bool:
+    """检测 PaddleOCR + PaddlePaddle 是否可导入（延迟导入，避免影响纯文本导入）"""
+    try:
+        _import_paddle("paddle")
+        _import_paddle("paddleocr")
+    except ImportError:
+        return False
+    return True
+
+
+def resolve_engine(preferred: str = ENGINE_AUTO) -> str:
+    """解析实际后端；显式引擎不可用时按 auto 顺序回落"""
+    if preferred == ENGINE_PADDLE and paddle_available():
+        return ENGINE_PADDLE
+    if preferred == ENGINE_VISION and vision_binary() is not None:
+        return ENGINE_VISION
+    if preferred == ENGINE_TESSERACT and tesseract_cmd() is not None:
+        return ENGINE_TESSERACT
+    if preferred in (ENGINE_PADDLE, ENGINE_VISION, ENGINE_TESSERACT):
+        if paddle_available():
+            return ENGINE_PADDLE
+        if vision_binary() is not None:
+            return ENGINE_VISION
+        return ENGINE_TESSERACT
+    if paddle_available():
+        return ENGINE_PADDLE
+    if vision_binary() is not None:
+        return ENGINE_VISION
+    return ENGINE_TESSERACT
 
 
 def tesseract_cmd() -> Optional[str]:
@@ -130,11 +183,7 @@ def pick_lang(preferred: str = DEFAULT_LANG) -> Tuple[str, Optional[str]]:
 
 # ------------------ 图片预处理 ------------------
 def _prepare(image: Image.Image, invert_dark: bool = False) -> Tuple[Image.Image, float]:
-    """灰度化、放大，深色底反相成浅底黑字，提升小字识别率
-
-    深色模式截图反相后更接近引擎训练时的浅底黑字，中文识别率明显提升；
-    Vision 对深色底本来就不敏感，因此只给 tesseract 打开 invert_dark。
-    """
+    """灰度放大；深色底反相为浅底黑字，仅 tesseract 启用反相"""
     gray = image.convert("L")
     if invert_dark and ImageStat.Stat(gray).mean[0] < 128:
         gray = ImageOps.invert(gray)
@@ -202,6 +251,19 @@ def _is_cjk(text: str) -> bool:
     return bool(text) and "\u4e00" <= text[0] <= "\u9fff"
 
 
+def _join_tokens(tokens: List[str]) -> str:
+    """按相邻 token 的语言类型拼接：中文之间不加空格，避免逐字拆散破坏噪声规则"""
+    out = ""
+    for token in tokens:
+        if not out:
+            out = token
+        elif _is_cjk(out[-1]) and _is_cjk(token):
+            out += token
+        else:
+            out += " " + token
+    return out
+
+
 def _parse_tsv(tsv: str, y_offset: int, scale: float) -> List[Line]:
     """把 tesseract TSV 输出按行聚合为带坐标的文本行"""
     grouped: dict = {}
@@ -224,7 +286,7 @@ def _parse_tsv(tsv: str, y_offset: int, scale: float) -> List[Line]:
         item["bottom"] = max(item["bottom"], top + height)
     lines = []
     for item in grouped.values():
-        text = "".join(item["text"]) if _is_cjk(item["text"][0]) else " ".join(item["text"])
+        text = _join_tokens(item["text"])
         lines.append((text, int(item["left"] / scale), int(item["top"] / scale) + y_offset,
                       int(item["right"] / scale), int(item["bottom"] / scale) + y_offset))
     return lines
@@ -237,6 +299,87 @@ def _tesseract_page(image: Image.Image, scale: float, lang: str, tmp: Path) -> L
         chunk.save(chunk_path)
         lines.extend(_parse_tsv(_run_tesseract(chunk_path, lang), int(top / scale), scale))
         chunk_path.unlink(missing_ok=True)
+    return lines
+
+
+# ------------------ PaddleOCR 后端 ------------------
+def _paddle_models_cached() -> bool:
+    """两个 PP-OCRv5 模型目录都在缓存里时无需下载提示"""
+    cache_home = os.environ.get("PADDLE_PDX_CACHE_HOME") or str(Path.home() / ".paddlex")
+    models = Path(cache_home) / "official_models"
+    return all((models / name).is_dir()
+               for name in ("PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec"))
+
+
+def _paddle_engine():
+    """延迟初始化 PaddleOCR 单例；线程数过高会在 Jetson 上触发 BLAS 段错误"""
+    global _PADDLE_OCR
+    if _PADDLE_OCR is None:
+        _import_paddle("paddle")  # 触发 cpp_extension 的 ccache 提示，需在过滤内完成
+        paddle_ocr_cls = _import_paddle("paddleocr").PaddleOCR
+        # 过滤模型构建的 INFO 噪音，保留告警与错误
+        logging.getLogger("paddlex").setLevel(logging.WARNING)
+        if not _paddle_models_cached():
+            print("  首次使用 PaddleOCR，正在下载模型（约数秒）...",
+                  file=sys.stderr, flush=True)
+        # 线程数取 min(4, 核心数)，超出核心数会触发 BLAS 段错误
+        cores = os.cpu_count() or 1
+        default_threads = min(4, cores)
+        threads = int(os.environ.get("CYBER_PADDLE_THREADS", str(default_threads)))
+        _PADDLE_OCR = paddle_ocr_cls(
+            text_detection_model_name="PP-OCRv5_mobile_det",
+            text_recognition_model_name="PP-OCRv5_mobile_rec",
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+            device="cpu",
+            enable_hpi=False,
+            cpu_threads=threads,
+        )
+    return _PADDLE_OCR
+
+
+def _paddle_page(image: Image.Image) -> List[Line]:
+    """分块送 PaddleOCR，把识别框映射回原图绝对坐标"""
+    import numpy as np
+    engine = _paddle_engine()
+    lines: List[Line] = []
+    chunk_tops = []
+    for top in range(0, image.height, PADDLE_CHUNK_HEIGHT):
+        chunk_tops.append(top)
+        if top + PADDLE_CHUNK_HEIGHT + PADDLE_CHUNK_OVERLAP >= image.height:
+            break
+    show_progress = sys.stderr.isatty()
+    completes = 0
+    try:
+        for index, top in enumerate(chunk_tops, 1):
+            if show_progress:
+                pct = min(100, int((index - 1) * 100 / len(chunk_tops)))
+                sys.stderr.write(f"\r  OCR 分块 {index}/{len(chunk_tops)}（{pct}%）   ")
+                sys.stderr.flush()
+            bottom = min(top + PADDLE_CHUNK_HEIGHT + PADDLE_CHUNK_OVERLAP, image.height)
+            # 识别模型只吃 3 通道，非 RGB 图须先转换
+            chunk = image.crop((0, top, image.width, bottom)).convert("RGB")
+            for result in engine.predict(np.array(chunk)):
+                texts = result.get("rec_texts", [])
+                polys = result.get("rec_polys", [])
+                for text, poly in zip(texts, polys):
+                    content = str(text).strip()
+                    if not content:
+                        continue
+                    points = np.asarray(poly)
+                    left = int(points[:, 0].min())
+                    right = int(points[:, 0].max())
+                    y_top = int(points[:, 1].min()) + top
+                    y_bottom = int(points[:, 1].max()) + top
+                    lines.append((content, left, y_top, right, y_bottom))
+            completes = index
+    finally:
+        if show_progress:
+            tail = "（100%）" if completes == len(chunk_tops) else "（已中断）"
+            sys.stderr.write(
+                f"\r  OCR 分块 {completes}/{len(chunk_tops)}{tail}   \n")
+            sys.stderr.flush()
     return lines
 
 
@@ -257,7 +400,10 @@ def _dedupe(lines: List[Line]) -> List[Line]:
     return unique
 
 
-def _ocr_page(image: Image.Image, lang: str, binary: Optional[str], tmp: Path) -> Page:
+def _ocr_page(image: Image.Image, lang: str, binary: Optional[str], tmp: Path,
+              engine: str = ENGINE_AUTO) -> Page:
+    if engine == ENGINE_PADDLE:
+        return _dedupe(_paddle_page(image)), int(image.width)
     gray, scale = _prepare(image, invert_dark=binary is None)
     try:
         if binary is not None:
@@ -270,9 +416,10 @@ def _ocr_page(image: Image.Image, lang: str, binary: Optional[str], tmp: Path) -
     return _dedupe(lines), int(image.width)
 
 
-def _cache_file(path: Path) -> Path:
+def _cache_file(path: Path, engine: str = ENGINE_AUTO) -> Path:
     stamp = path.stat()
-    raw = f"{path.resolve()}:{stamp.st_size}:{int(stamp.st_mtime)}".encode()
+    raw = (f"{CACHE_VERSION}:{engine}:{path.resolve()}:{stamp.st_size}:"
+           f"{int(stamp.st_mtime)}").encode()
     cache_dir = Path.home() / ".cache" / "cyber_ocr" / "pages"
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / f"{hashlib.sha1(raw).hexdigest()}.json"
@@ -296,13 +443,15 @@ def _save_cache(cache: Path, pages: List[Page]) -> None:
         pass
 
 
-def ocr_pages(path: Path, lang: str = DEFAULT_LANG) -> List[Page]:
-    """对图片（或 PDF）逐页 OCR，返回 [(行列表, 宽), ...]；结果按文件指纹缓存"""
-    cache = _cache_file(path)
+def ocr_pages(path: Path, lang: str = DEFAULT_LANG,
+              engine: str = ENGINE_AUTO) -> List[Page]:
+    """对图片（或 PDF）逐页 OCR，返回 [(行列表, 宽), ...]；按文件指纹+引擎缓存"""
+    engine = resolve_engine(engine)
+    cache = _cache_file(path, engine)
     cached = _load_cache(cache)
     if cached is not None:
         return cached
-    binary = vision_binary()
+    binary = vision_binary() if engine == ENGINE_VISION else None
     pages: List[Page] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -312,20 +461,21 @@ def ocr_pages(path: Path, lang: str = DEFAULT_LANG) -> List[Page]:
                 print(f"⚠ {path.name}: {warning}", file=sys.stderr)
             for image in images:
                 try:
-                    pages.append(_ocr_page(image, lang, binary, tmp_path))
+                    pages.append(_ocr_page(image, lang, binary, tmp_path, engine))
                 finally:
                     image.close()
         else:
             with Image.open(path) as image:
-                pages.append(_ocr_page(image.copy(), lang, binary, tmp_path))
+                pages.append(_ocr_page(image.copy(), lang, binary, tmp_path, engine))
     if pages:
         _save_cache(cache, pages)
     return pages
 
 
-def ocr_image_lines(path: Path, lang: str = DEFAULT_LANG) -> Page:
+def ocr_image_lines(path: Path, lang: str = DEFAULT_LANG,
+                    engine: str = ENGINE_AUTO) -> Page:
     """兼容接口：返回第一页的行列表与宽度"""
-    pages = ocr_pages(path, lang)
+    pages = ocr_pages(path, lang, engine)
     return pages[0] if pages else ([], 0)
 
 
@@ -335,8 +485,13 @@ def _is_meta(text: str) -> bool:
 
 
 def _header_cut(lines: List[Line]) -> int:
-    """按行高估算并跳过顶部状态栏/联系人名（最多 4 行）"""
+    """按行高估算并跳过顶部状态栏/联系人名（最多 4 行）
+
+    昵称行打头的导出文本无头部可切，误切会丢第一条消息。
+    """
     if not lines:
+        return 0
+    if SPEAKER_ONLY_RE.match(lines[0][0].strip()):
         return 0
     heights = sorted(max(1, line[4] - line[2]) for line in lines)
     limit = heights[len(heights) // 2] * 3
@@ -345,7 +500,7 @@ def _header_cut(lines: List[Line]) -> int:
         if line[2] >= limit:
             break
         cut += 1
-    return cut
+    return min(cut, len(lines) - 1)
 
 
 def _page_body(lines: List[Line]) -> List[Line]:
@@ -374,8 +529,27 @@ def _label_turns(body: List[Line]) -> List[Tuple[str, str]]:
     return turns
 
 
-def _position_turns(body: List[Line], width: int) -> List[Tuple[str, str]]:
-    """普通气泡版式：靠右 margin 更小算 self；极短折行继承上一行角色"""
+def _is_green_bubble(image, left: int, top: int,
+                     right: int, bottom: int) -> bool:
+    """取样文本行周边像素，绿色气泡判定为 self（微信/WhatsApp 深色主题）"""
+    if image is None:
+        return False
+    cy = (top + bottom) // 2
+    try:
+        rgb = image.convert("RGB")
+        samples = [
+            rgb.getpixel((max(0, left - 15), cy)),
+            rgb.getpixel((min(rgb.width - 1, right + 15), cy)),
+            rgb.getpixel((min(rgb.width - 1, left + 8), cy)),
+        ]
+    except (IndexError, ValueError, OSError):
+        return False
+    return any(r < g * 0.72 and b < g * 0.72 and g > 60 for r, g, b in samples)
+
+
+def _position_turns(body: List[Line], width: int,
+                    image=None) -> List[Tuple[str, str]]:
+    """普通气泡版式：优先按气泡颜色，退回左右对齐；相邻折行并入同一条消息"""
     turns: List[Tuple[str, str]] = []
     prev_role: Optional[str] = None
     prev_bottom: Optional[int] = None
@@ -383,20 +557,31 @@ def _position_turns(body: List[Line], width: int) -> List[Tuple[str, str]]:
     for text, left, top, right, bottom in body:
         content = text.strip()
         height = max(1, bottom - top)
-        role = "self" if (width - right) < left else "other"
-        near_prev = prev_bottom is not None and top - prev_bottom <= prev_height * 1.2
-        if prev_role is not None and len(content) <= 3 and near_prev:
-            role = prev_role
-        turns.append((role, content))
+        near_prev = prev_bottom is not None and \
+            top - prev_bottom <= prev_height * 1.2
+        green = _is_green_bubble(image, left, top, right, bottom)
+        if green:
+            role = "self"
+        else:
+            role = "self" if (width - right) < left else "other"
+            if prev_role is not None and len(content) <= 3 and near_prev:
+                role = prev_role
+        # 绿气泡折行起点可能靠左，放宽阈值避免误判
+        fold = left < width * 0.2 or (green and left < width * 0.65)
+        if turns and role == turns[-1][0] and near_prev and fold:
+            turns[-1] = (role, turns[-1][1] + content)
+        else:
+            turns.append((role, content))
         prev_role, prev_bottom, prev_height = role, bottom, height
     return turns
 
 
-def lines_to_turns(lines: List[Line], width: int) -> List[Tuple[str, str]]:
+def lines_to_turns(lines: List[Line], width: int,
+                   image=None) -> List[Tuple[str, str]]:
     """OCR 文本行 -> (角色, 文本)
 
     昵称行占比 >= LABEL_PAGE_RATIO 按转发记录解析（label 交给调用方映射），
-    否则按气泡左右对齐判定 self / other。
+    否则按气泡颜色/左右对齐判定 self / other。image 为原图时启用颜色判定。
     """
     body = _page_body(lines)
     if not body:
@@ -404,7 +589,7 @@ def lines_to_turns(lines: List[Line], width: int) -> List[Tuple[str, str]]:
     speaker_lines = sum(1 for line in body if SPEAKER_ONLY_RE.match(line[0].strip()))
     if speaker_lines / len(body) >= LABEL_PAGE_RATIO:
         return _label_turns(body)
-    return _position_turns(body, width)
+    return _position_turns(body, width, image)
 
 
 # ------------------ PDF ------------------

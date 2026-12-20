@@ -1,19 +1,26 @@
 ---
-title: Ollama 模型转换工具
+title: Ollama / GGUF ↔ Hugging Face 转换工具
 ---
 
-将本地 Ollama 模型转换为 Hugging Face 格式，支持完整权重转换和简化配置转换。
+`scripts/ollama_to_hf.py` 是一个双向转换工具：
 
-## 安装依赖
+- 默认方向（to-hf）：Ollama 模型或 GGUF / safetensors / bin / pt 文件 →
+  Hugging Face 目录，支持完整权重转换与简化配置转换。
+- 反向（`--to-ollama`）：Hugging Face 仓库或本地目录 → GGUF → Ollama 模型。
+
+## 依赖
 
 ```bash
 pip install -r requirements.txt
-pip install llama-cpp-python transformers safetensors
 ```
 
-## 快速开始
+完整转换用 vendored 的 `gguf-py`（`.llama-tools/llama.cpp/gguf-py`）
+加 transformers 的 GGUF loader，不需要 `llama-cpp-python`。
+当前环境没有 `safetensors` 包，完整模式产出 `pytorch_model.bin`。
 
-### 方式一：通过 Ollama 模型名转换
+## to-hf：Ollama / 模型文件 → Hugging Face
+
+通过 Ollama 模型名转换：
 
 ```bash
 python scripts/ollama_to_hf.py \
@@ -22,7 +29,7 @@ python scripts/ollama_to_hf.py \
   --hf-model Qwen/Qwen-7B
 ```
 
-### 方式二：直接转换模型文件
+直接转换模型文件：
 
 ```bash
 python scripts/ollama_to_hf.py \
@@ -31,26 +38,17 @@ python scripts/ollama_to_hf.py \
   --hf-model Qwen/Qwen-7B
 ```
 
-支持以下文件格式：
+Ollama 的 sha256 命名 blob 可直接作为 `--model-file`，包括裸 64 位十六进制
+和 `sha256-<digest>` 两种文件名。无扩展名时按文件头识别格式：
 
-- `.gguf` - GGUF 格式模型
-- `.safetensors` - SafeTensors 格式模型
-- `.bin` - PyTorch Bin 格式模型
-- `.pt` - PyTorch PT 格式模型
-- **sha256 命名的文件** - 无扩展名的 blob 文件（自动检测格式）
+- `GGUF` 魔数 → gguf
+- 8 字节长度 + JSON 张量元数据 → safetensors
+- zip（`PK\x03\x04`）或 pickle 协议 → bin
 
-**注意**：对于 sha256 命名的文件（如 Ollama 的 blob 文件），脚本会自动检测文件格式。
+safetensors / bin blob 复制到输出目录时会写成 `model.safetensors` /
+`pytorch_model.bin`，便于 HF 直接加载；多个文件按序号追加 `-1`、`-2`。
 
-### 转换 sha256 命名的文件
-
-```bash
-python scripts/ollama_to_hf.py \
-  --model-file ~/.ollama/models/blobs/sha256-aeaeda25e63... \
-  --output models/hf/qwen \
-  --hf-model Qwen/Qwen-7B
-```
-
-### 简化转换（仅 tokenizer 和配置）
+仅保存 tokenizer 和配置（不转权重）：
 
 ```bash
 python scripts/ollama_to_hf.py \
@@ -60,47 +58,81 @@ python scripts/ollama_to_hf.py \
   --simple-conversion
 ```
 
+## to-ollama：Hugging Face → GGUF → Ollama
+
+从本地 HF 目录转换，产出 GGUF 与 Modelfile，但不注册到 Ollama：
+
+```bash
+python scripts/ollama_to_hf.py --to-ollama \
+  --hf-dir models/hf/qwen \
+  --ollama-model qwen-hf:latest \
+  --outfile models/qwen-hf.gguf \
+  --outtype f16 --no-create
+```
+
+从 HF 仓库转换并注册到 Ollama（`--remote` 让转换器远程读取权重）：
+
+```bash
+python scripts/ollama_to_hf.py --to-ollama \
+  --hf-model Qwen/Qwen2.5-0.5B-Instruct --remote \
+  --ollama-model qwen-hf:latest \
+  --outfile models/qwen-hf.gguf \
+  --system "You are a helpful assistant." \
+  --parameter temperature=0.7 --parameter num_ctx=2048
+```
+
+`--system` / `--template` / `--parameter KEY=VALUE` 写入 Modelfile；
+`--parameter` 可重复指定。文本不能含换行或三引号。
+
 ## 参数说明
 
 | 参数 | 说明 |
 |------|------|
-| `--ollama-model` | Ollama 模型名称（支持带 tag，如 `qwen3.5:4b`） |
-| `--model-file` | 直接指定模型文件路径（与 `--ollama-model` 互斥） |
-| `--output` | 输出目录路径（必需） |
-| `--hf-model` | 对应的 Hugging Face 模型名称（用于加载 tokenizer） |
-| `--tokenizer` | 指定 tokenizer 名称（覆盖 `--hf-model`） |
-| `--simple-conversion` | 仅保存 tokenizer 和配置，不转换权重 |
-| `--full-conversion` | 使用完整转换（GGUF 模型默认启用） |
-| `--force-install` | 强制重新安装转换工具 |
+| `--to-ollama` | 切到反向：HF → GGUF → Ollama |
+| `--ollama-model` | to-hf 为来源模型名；to-ollama 为目标模型名 |
+| `--model-file` | to-hf 直接指定模型文件（与 `--ollama-model` 互斥） |
+| `--output` | to-hf 输出目录（该方向必需） |
+| `--hf-model` | to-hf 用于加载 tokenizer；to-ollama 为来源 HF 仓库 |
+| `--tokenizer` | to-hf 覆盖 tokenizer 名称 |
+| `--format` | to-hf 指定模型格式，默认自动检测 |
+| `--simple-conversion` | to-hf 仅保存 tokenizer 和配置 |
+| `--full-conversion` | to-hf 完整转换（GGUF 默认启用） |
+| `--hf-dir` | to-ollama 本地 HF 目录（需含 config.json） |
+| `--remote` | to-ollama 远程读取 safetensors，配合 `--hf-model` |
+| `--outfile` | to-ollama 输出 GGUF 路径（该方向必需） |
+| `--outtype` | GGUF 张量类型，默认 auto |
+| `--python` | 运行转换器的解释器（python / python3） |
+| `--system` | Modelfile SYSTEM 文本 |
+| `--template` | Modelfile TEMPLATE 文本 |
+| `--parameter` | Modelfile PARAMETER，可重复 |
+| `--no-create` | 只产出 GGUF 与 Modelfile，不调用 ollama create |
 | `-v` | 显示详细日志 |
 
 ## 转换流程
 
-### 通过 Ollama 模型名转换
+to-hf 通过 Ollama 模型名：
 
-1. 自动从 `~/.ollama/models/` 查找模型文件（通过 manifest 定位 blob）
-2. 自动检测 blob 存储格式：
-   - 新格式：`blobs/sha256/{digest[:2]}/{digest}`
-   - 旧格式：`blobs/sha256-{digest}`
-3. 支持 sha256 命名的无扩展名文件（自动检测格式）
-4. 首次运行自动安装 `llama.cpp` 转换工具到 `~/.llama-cpp-tools/`
-5. 从 Hugging Face 加载 tokenizer
-6. 执行模型转换并保存到输出目录
+1. 从 `~/.ollama/models/` 的 manifest 定位 blob（新格式
+   `blobs/sha256/{digest[:2]}/{digest}`，旧格式 `blobs/sha256-{digest}`）
+2. 按扩展名或文件头检测格式
+3. GGUF 完整模式用 transformers loader 反量化、映射权重名并读出配置；
+   写 `config.json` + `pytorch_model.bin`（无 safetensors 包时）
+4. 简化模式只写配置与 tokenizer
+5. safetensors / bin / pt 走权重复制路径
 
-### 直接转换模型文件
+to-ollama：
 
-1. 自动检测模型文件格式（通过扩展名或文件头）
-   - 有扩展名：根据扩展名识别（.gguf, .safetensors, .bin, .pt）
-   - 无扩展名（sha256 命名）：读取文件头自动识别格式
-2. 从 Hugging Face 加载 tokenizer
-3. 执行模型转换并保存到输出目录
-4. 完整转换模式下加载模型结构并转换权重，简化转换模式下仅保存 tokenizer 和配置
+1. 校验来源（HF 仓库名白名单或本地目录的 config.json）
+2. 调用 vendored `convert_hf_to_gguf.py` 产出 GGUF
+3. 在 GGUF 旁生成 Modelfile
+4. 调用 `ollama create <name> -f <Modelfile>`（`--no-create` 时跳过）
 
 ## 注意事项
 
-- 转换大模型需要较长时间，请耐心等待
-- 确保有足够的磁盘空间存储转换后的模型
-- 遵守模型的许可证要求
+- 转换大模型耗时较长，需要足够磁盘空间；遵守模型许可证要求
+- 首次使用会以稀疏浅克隆把 llama.cpp 的 `gguf-py`、`conversion` 和
+  `convert_hf_to_gguf.py` 拉到 `.llama-tools/llama.cpp/`（约 5MB）
+- 完整模式不支持的 GGUF 架构会明确报错，可改用 `--simple-conversion`
 
 ## 相关链接
 

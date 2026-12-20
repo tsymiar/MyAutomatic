@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# scripts/train.py
+# scripts/llm_train.py
 import os
 import sys
 import yaml
@@ -26,19 +26,17 @@ def load_config(config_path):
     with open(config_path, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
 
-    # 验证必需的配置字段
     required_sections = ['model', 'training', 'data', 'logging', 'scheduler', 'lora']
     for section in required_sections:
         if section not in config:
             raise ValueError(f"配置文件缺少必需的节: {section}")
 
-    # 验证 training 节的必需字段
     required_training_keys = ['out_dir', 'batch_size', 'epochs', 'lr', 'weight_decay', 'grad_clip', 'early_stop_patience', 'save_interval']
     for key in required_training_keys:
         if key not in config['training']:
             raise ValueError(f"配置文件 training 节缺少必需字段: {key}")
 
-    # 添加默认值
+
     config['training']['gradient_accumulation_steps'] = config['training'].get('gradient_accumulation_steps', 1)
     config['training']['val_batch_size'] = config['training'].get('val_batch_size', config['training']['batch_size'])
     config['data']['num_workers'] = config['data'].get('num_workers', 4)
@@ -56,7 +54,7 @@ class Trainer:
         self.config = config
         self.args = args
         self.device = self._setup_device()
-        self.writer = None  # 先初始化为 None
+        self.writer = None
         self._setup_logging()
         try:
             self._load_model_and_tokenizer()
@@ -70,7 +68,6 @@ class Trainer:
             raise
 
     def cleanup(self):
-        """清理资源"""
         if hasattr(self, 'writer') and self.writer is not None:
             self.writer.close()
 
@@ -82,7 +79,6 @@ class Trainer:
         return False
 
     def _setup_device(self):
-        """设置训练设备"""
         if torch.cuda.is_available():
             if self.args.local_rank != -1:
                 torch.distributed.init_process_group(backend='nccl')
@@ -119,7 +115,6 @@ class Trainer:
         logging.info(f"TensorBoard日志: {self.log_dir}")
 
     def _load_model_and_tokenizer(self):
-        """加载模型和 tokenizer"""
         try:
             model_cfg = self.config['model']
             model_path = model_cfg.get('local_model_path') or model_cfg['model_name']
@@ -160,7 +155,6 @@ class Trainer:
         try:
             data_cfg = self.config['data']
 
-            # 验证数据文件存在性
             if not os.path.exists(data_cfg['train_path']):
                 raise FileNotFoundError(f"训练数据文件不存在: {data_cfg['train_path']}")
             if not os.path.exists(data_cfg['val_path']):
@@ -194,7 +188,7 @@ class Trainer:
                 sampler=train_sampler,
                 shuffle=(train_sampler is None),
                 num_workers=data_cfg['num_workers'],
-                pin_memory=False,
+                pin_memory=(self.device.type == "cuda"),
                 drop_last=True,  # 确保梯度累积时批次大小一致
                 collate_fn=collator,
             )
@@ -203,7 +197,7 @@ class Trainer:
                 batch_size=self.config['training']['val_batch_size'],
                 shuffle=False,
                 num_workers=data_cfg['num_workers'],
-                pin_memory=False,
+                pin_memory=(self.device.type == "cuda"),
                 collate_fn=collator,
             )
 
@@ -247,7 +241,6 @@ class Trainer:
             attention_mask = batch['attention_mask'].to(self.device)
             labels = batch['labels'].to(self.device)
 
-            # 混合精度前向传播
             autocast_device = 'cuda' if self.device.type == 'cuda' else 'cpu'
             with torch.amp.autocast(device_type=autocast_device, enabled=self.use_fp16):
                 outputs = self.model(
@@ -255,9 +248,8 @@ class Trainer:
                     attention_mask=attention_mask,
                     labels=labels
                 )
-                loss = outputs.loss / gradient_accumulation_steps  # 归一化损失
+                loss = outputs.loss / gradient_accumulation_steps
 
-            # 反向传播
             if self.use_fp16 and self.scaler:
                 self.scaler.scale(loss).backward()
             else:
@@ -265,13 +257,11 @@ class Trainer:
 
             # 梯度累积：达到累积步数后更新参数
             if (step + 1) % gradient_accumulation_steps == 0:
-                # 梯度裁剪
                 if self.config['training']['grad_clip'] > 0:
                     if self.use_fp16 and self.scaler:
                         self.scaler.unscale_(self.optimizer)
                     nn.utils.clip_grad_norm_(self.model.parameters(), self.config['training']['grad_clip'])
 
-                # 更新参数
                 if self.use_fp16 and self.scaler:
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
@@ -288,7 +278,6 @@ class Trainer:
                 logging.info(f'Epoch {epoch} step {step}/{len(self.train_loader)} - '
                              f'Loss: {loss.item() * gradient_accumulation_steps:.4f}')
 
-            # 记录学习率
             if self.args.local_rank in [0, -1] and step % 100 == 0:
                 current_lr = self.optimizer.param_groups[0]['lr']
                 self.writer.add_scalar('Learning_Rate', current_lr, epoch * len(self.train_loader) + step)
@@ -296,7 +285,6 @@ class Trainer:
         return total_loss / len(self.train_loader)
 
     def train(self):
-        """训练循环"""
         best_val_loss = float('inf')
         patience_counter = 0
         gradient_accumulation_steps = self.config['training']['gradient_accumulation_steps']
@@ -311,7 +299,6 @@ class Trainer:
 
             avg_loss = self._train_one_epoch(epoch, gradient_accumulation_steps)
 
-            # 验证
             val_loss = self.validate()
 
             # 只在主进程记录日志
@@ -323,19 +310,17 @@ class Trainer:
                 self.writer.add_scalar('Loss/train', avg_loss, epoch)
                 self.writer.add_scalar('Loss/val', val_loss, epoch)
 
-                # 保存最佳模型
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
                     patience_counter = 0
                     self._save_checkpoint(epoch, is_best=True, best_val_loss=best_val_loss)
-                    logging.info(f"保存最佳模型，验证损失: {best_val_loss:.4f}")
+                    logging.info(f"生成最佳模型文件，验证损失: {best_val_loss:.4f}")
                 else:
                     patience_counter += 1
                     if patience_counter >= self.config['training']['early_stop_patience']:
                         logging.info(f"早停触发，验证损失 {patience_counter} 轮未改善")
                         break
 
-                # 定期保存 checkpoint
                 if epoch % self.config['training']['save_interval'] == 0:
                     self._save_checkpoint(epoch, best_val_loss=best_val_loss)
 
@@ -344,7 +329,6 @@ class Trainer:
             logging.info(f"最佳验证损失: {best_val_loss:.4f}")
 
     def validate(self):
-        """验证模型"""
         self.model.eval()
         total_loss = 0
 
@@ -356,7 +340,6 @@ class Trainer:
                 attention_mask = batch['attention_mask'].to(self.device)
                 labels = batch['labels'].to(self.device)
 
-                # 使用混合精度进行验证
                 with torch.amp.autocast(device_type='cuda' if self.device.type == 'cuda' else 'cpu', enabled=self.use_fp16):
                     outputs = self.model(
                         input_ids=input_ids,
@@ -391,7 +374,6 @@ class Trainer:
         model_to_save.save_pretrained(save_path)
         self.tokenizer.save_pretrained(save_path)
 
-        # 训练状态
         checkpoint_state = {
             'epoch': epoch,
             'optimizer_state_dict': self.optimizer.state_dict(),
@@ -400,7 +382,6 @@ class Trainer:
             'config': self.config,
         }
 
-        # 如果使用 FP16，保存 scaler 状态
         if self.use_fp16 and self.scaler is not None:
             checkpoint_state['scaler_state_dict'] = self.scaler.state_dict()
 
@@ -414,7 +395,6 @@ if __name__ == '__main__':
         args = parse_args()
         config = load_config(args.config)
 
-        # 使用上下文管理器确保资源正确清理
         with Trainer(config, args) as trainer:
             trainer.train()
     except KeyboardInterrupt:

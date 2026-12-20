@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 # scripts/ollama_to_hf.py
-"""将本地 Ollama 模型转换为 Hugging Face 格式"""
+"""Ollama / GGUF 与 Hugging Face 双向转换。
+
+默认方向（to-hf）：Ollama 模型或 GGUF 文件 → HF 目录。
+反向（to-ollama）：HF 仓库或本地目录 → GGUF → Ollama 模型。
+两个方向共用校验、安全命令执行与转换工具定位逻辑。
+"""
 import os
 import sys
 import re
 import json
+import struct
 import shutil
 import logging
 import argparse
 import subprocess  # nosec B404
 from pathlib import Path
 
-# 注意: transformers 库在函数内部按需导入以加快启动速度
-# 各函数在需要时通过 from transformers import ... 延迟加载
+# transformers 按需导入，加快启动速度
 
 # 添加项目根目录到路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# 全局常量: sha256 格式文件名正则 (64位十六进制)
-SHA256_PATTERN = re.compile(r'^[a-f0-9]{64}$')
+# 全局常量: Ollama blob 文件名（裸 64 位十六进制，或 sha256- 前缀）
+SHA256_PATTERN = re.compile(r'^(?:sha256-)?[a-f0-9]{64}$', re.IGNORECASE)
 
 # 系统敏感目录列表 — 禁止 subprocess 传入这些路径
 _FORBIDDEN_PATH_PREFIXES = [
@@ -68,6 +73,56 @@ def _validate_model_name(value, label, pattern):
         )
 
 
+# 反向转换（HF → GGUF → Ollama）使用的常量
+_OUTTYPE_CHOICES = ["f32", "f16", "bf16", "q8_0", "tq1_0", "tq2_0", "auto"]
+_PARAM_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BLOCK_FORBIDDEN = ('"""', "\r", "\n")
+
+
+def _validate_hf_repo(value):
+    """HF 仓库名额外拒绝 '..' 路径段（共享正则的字符类允许点号）。"""
+    _validate_model_name(value, "Hugging Face 仓库名", _HF_REPO_PATTERN)
+    if ".." in value.split("/"):
+        raise ValueError(f"非法的 Hugging Face 仓库名: {value!r}")
+
+
+def _validate_block(value, label):
+    """Modelfile 三引号块不能包含换行或三引号，避免破坏文件结构。"""
+    if any(token in value for token in _BLOCK_FORBIDDEN):
+        raise ValueError(f"{label}不能包含换行或三引号")
+
+
+def _resolve_python(value):
+    """解析解释器路径：白名单只认 python / python3，且路径必须存在且安全。"""
+    candidate = Path(value)
+    if candidate.parent == Path("."):
+        found = shutil.which(value)
+        if found is None:
+            raise FileNotFoundError(f"找不到解释器: {value}")
+        candidate = Path(found)
+    if candidate.name not in ("python", "python3"):
+        raise ValueError("--python 必须是名为 python 或 python3 的可执行文件")
+    if not candidate.is_file():
+        raise FileNotFoundError(f"解释器不是文件: {candidate}")
+    _validate_safe_path(candidate)
+    # 不跟随软链：venv 的 bin/python 指向 /usr/bin/python3.x，
+    # 解析后会因 basename 不在白名单而被 run_command 拒绝。
+    return str(candidate.absolute())
+
+
+def _enable_bundled_gguf():
+    """注入 vendored gguf-py，并手动设置 transformers 的 GGUF 版本元数据"""
+    gguf_py = Path(__file__).resolve().parent / ".llama-tools" \
+        / "llama.cpp" / "gguf-py"
+    if not gguf_py.is_dir():
+        raise FileNotFoundError(f"找不到 vendored gguf-py: {gguf_py}")
+    sys.path.insert(0, str(gguf_py))
+
+    import transformers.utils.import_utils as import_utils
+    import_utils._is_gguf_available = True
+    import_utils._gguf_version = "0.19.0"
+
+
 def _validate_cli_args(args):
     """
     入口校验：所有用户可控参数在使用前统一过一遍白名单 / 路径检查
@@ -94,7 +149,6 @@ def _validate_cli_args(args):
 
 
 def setup_logging(verbose=False):
-    """设置日志"""
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
@@ -122,17 +176,14 @@ def run_command(cmd, cwd=None, capture_output=True):
     Raises:
         ValueError: cmd 无效或 cwd 不安全
     """
-    # 输入校验: cmd 必须为非空字符串列表
     if not isinstance(cmd, list) or len(cmd) == 0:
         raise ValueError("cmd 必须为非空的字符串列表")
     if not all(isinstance(arg, str) for arg in cmd):
         raise ValueError("cmd 中所有元素必须为字符串")
 
-    # 可执行文件白名单校验: 拒绝白名单之外的程序 (含用户可控输入)
     if os.path.basename(cmd[0]) not in _ALLOWED_BINARIES:
         raise ValueError(f"不允许执行的程序: {cmd[0]}")
 
-    # cwd 校验: 若提供则必须存在且为目录
     if cwd is not None:
         cwd_path = Path(cwd)
         if not cwd_path.is_dir():
@@ -164,32 +215,45 @@ def run_command(cmd, cwd=None, capture_output=True):
 
 
 def install_llama_cpp_converter():
-    # 安装 llama.cpp-to-hf 转换工具
+    # 安装 llama.cpp（提供 gguf-py 与 convert_hf_to_gguf.py）
     # 使用脚本所在目录作为基准，避免 CWD 可控时指向恶意路径
     script_dir = Path(__file__).resolve().parent
     tools_dir = script_dir / ".llama-tools"
-    converter_dir = tools_dir / "llama.cpp-to-hf"
+    converter_dir = tools_dir / "llama.cpp"
 
-    # 检查是否已安装
     if converter_dir.exists():
-        logging.info(f"llama.cpp-to-hf 已安装在: {converter_dir}")
+        logging.info(f"llama.cpp 已安装在: {converter_dir}")
         return converter_dir
 
     try:
-        logging.info("开始安装 llama.cpp-to-hf 工具...")
+        logging.info("开始安装 llama.cpp 工具（稀疏浅克隆）...")
         tools_dir.mkdir(parents=True, exist_ok=True)
 
-        # 克隆仓库
         repo_url = "https://github.com/ggerganov/llama.cpp"
+        # 只保留转换器需要的三个路径；GitHub 支持 blob 过滤，实测约 4.7MB
+        sparse_paths = ["gguf-py", "conversion", "convert_hf_to_gguf.py"]
         returncode, _, stderr = run_command(
-            ["git", "clone", repo_url, str(converter_dir)]
+            ["git", "clone", "--depth", "1", "--filter=blob:none",
+             "--sparse", repo_url, str(converter_dir)]
         )
+        if returncode == 0:
+            returncode, _, stderr = run_command(
+                ["git", "-C", str(converter_dir), "sparse-checkout", "set",
+                 *sparse_paths]
+            )
+
+        if returncode != 0:
+            logging.warning(f"稀疏克隆失败({stderr})，退回普通浅克隆")
+            shutil.rmtree(converter_dir, ignore_errors=True)
+            returncode, _, stderr = run_command(
+                ["git", "clone", "--depth", "1", repo_url, str(converter_dir)]
+            )
 
         if returncode != 0:
             logging.error(f"克隆仓库失败: {stderr}")
             return None
 
-        logging.info(f"llama.cpp-to-hf 已安装到: {converter_dir}")
+        logging.info(f"llama.cpp 已安装到: {converter_dir}")
         return converter_dir
 
     except Exception as e:
@@ -243,7 +307,7 @@ def _parse_model_name(ollama_model_name):
 
 
 def _locate_manifest(manifest_dir, model, tag):
-    """按新/旧两种路径格式查找 manifest，返回 (manifest_path, 已尝试路径列表)"""
+    """按两种受支持路径格式查找 manifest，返回 (manifest_path, 已尝试路径列表)"""
     possible_manifest_paths = [
         manifest_dir / "registry.ollama.ai" / "library" / model / tag,
         manifest_dir / "library" / model / tag,
@@ -356,7 +420,7 @@ def _scan_manifest_layers(manifest_path, ollama_root):
             continue
 
         digest_lower = digest_full.split(":")[1].lower()
-        # 新格式: blobs/sha256/{digest[:2]}/{digest}；旧格式: blobs/sha256-{digest}
+        # 兼容两种 blob 布局：blobs/sha256/{前两位}/{digest} 与 blobs/sha256-{digest}
         possible_blob_paths = [
             ollama_root / "blobs" / "sha256" / digest_lower[:2] / digest_lower,
             ollama_root / "blobs" / f"sha256-{digest_lower}",
@@ -381,7 +445,7 @@ def _collect_blob_files(ollama_root):
     """在 blobs 目录中收集所有可能是模型权重的文件"""
     all_model_files = []
 
-    # 新格式: blobs/sha256/{digest[:2]}/{digest}；旧格式: blobs/sha256-{digest}
+    # 兼容两种 blob 布局：blobs/sha256/{前两位}/{digest} 与 blobs/sha256-{digest}
     for search_dir in (ollama_root / "blobs" / "sha256", ollama_root / "blobs"):
         if not search_dir.exists():
             continue
@@ -402,7 +466,6 @@ def _collect_blob_files(ollama_root):
             for blob_file in search_dir.iterdir():
                 if not blob_file.is_file() or not blob_file.name.startswith("sha256-"):
                     continue
-                # 移除 "sha256-" 前缀后再校验是否为合法 sha256
                 if SHA256_PATTERN.match(blob_file.name[7:].lower()):
                     all_model_files.append(blob_file)
 
@@ -419,7 +482,6 @@ def _scan_blobs_directory(ollama_root):
             f"在 {ollama_root} 中找不到模型文件，已找到 manifest 但无法定位 blob 文件"
         )
 
-    # 按修改时间排序，取最新的
     all_model_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
     latest_file = all_model_files[0]
     file_format = _detect_file_format(latest_file)
@@ -441,7 +503,6 @@ def find_model_files_in_path(model_dir):
     """
     model_dir = Path(model_dir)
 
-    # 查找 GGUF 文件 (Ollama 常用格式)
     gguf_files = list(model_dir.glob("*.gguf"))
     safetensors_files = list(model_dir.glob("*.safetensors"))
     bin_files = list(model_dir.glob("*.bin"))
@@ -465,74 +526,69 @@ def find_model_files_in_path(model_dir):
 
 def convert_gguf_to_hf_complete(gguf_path, output_path, hf_model_name=None, tokenizer_name=None, force_install=False):
     """
-    使用 llama.cpp-to-hf 工具将 GGUF 格式模型完整转换为 Hugging Face 格式
+    完整转换 GGUF → Hugging Face 目录。
 
-    Args:
-        gguf_path: GGUF 模型文件路径
-        output_path: 输出目录路径
-        hf_model_name: 对应的 Hugging Face 模型名称 (用于加载 tokenizer)
-        tokenizer_name: 指定的 tokenizer 名称
-        force_install: 强制重新安装转换工具
+    通过 transformers 的 GGUF loader 在进程内反量化并映射权重名，
+    再以 config.json + pytorch_model.bin 落盘（无 safetensors 包环境）。
     """
     try:
-        from transformers import AutoTokenizer
+        from transformers import AutoConfig, AutoTokenizer
 
         logging.info("开始完整转换 GGUF 模型...")
 
-        # 路径安全性校验: 拒绝系统敏感路径
         gguf_path = Path(gguf_path).resolve()
         output_path = Path(output_path).resolve()
         _validate_safe_path(gguf_path)
         _validate_safe_path(output_path)
 
-        # 安装转换工具
-        converter_dir = install_llama_cpp_converter()
-        if converter_dir is None:
-            raise RuntimeError("无法安装 llama.cpp-to-hf 工具")
+        _enable_bundled_gguf()
+        from transformers.modeling_gguf_pytorch_utils import load_gguf_checkpoint
 
-        # 如果没有指定 tokenizer 名称，尝试从模型名称推断
-        if tokenizer_name is None:
-            if hf_model_name:
-                tokenizer_name = hf_model_name
-            else:
-                raise ValueError("需要指定 Hugging Face 模型名称以加载 tokenizer")
+        parsed = load_gguf_checkpoint(str(gguf_path), return_tensors=True)
+        config_dict = dict(parsed["config"])
+        config_dict.pop("_model_name_or_path", None)
+        model_type = config_dict.pop("model_type", None)
+        if not model_type:
+            raise RuntimeError("GGUF 元数据缺少 general.architecture，无法推断模型类型")
 
-        # 加载并保存 tokenizer
-        logging.info(f"从 Hugging Face 加载 tokenizer: {tokenizer_name}")
-        try:
-            tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
-            output_path = Path(output_path)
-            output_path.mkdir(parents=True, exist_ok=True)
+        # 有 HF 模型名时以其配置为底，保留 tie_word_embeddings 等 GGUF 不含的字段
+        if hf_model_name:
+            try:
+                base = AutoConfig.from_pretrained(
+                    hf_model_name, trust_remote_code=True
+                ).to_dict()
+                base.update(config_dict)
+                config_dict = base
+            except Exception as exc:
+                logging.warning(f"无法加载 HF 配置 {hf_model_name}: {exc}")
+        config = AutoConfig.for_model(model_type, **config_dict)
+        if not getattr(config, "architectures", None):
+            config.architectures = [f"{model_type.capitalize()}ForCausalLM"]
+
+        output_path.mkdir(parents=True, exist_ok=True)
+        config.save_pretrained(str(output_path))
+        logging.info(f"配置已保存到: {output_path}")
+
+        # 无 safetensors 包，直接写 torch_bin 权重
+        weights = parsed.get("tensors") or {}
+        if not weights:
+            raise RuntimeError("GGUF 未解析出任何权重张量")
+        weights_path = output_path / "pytorch_model.bin"
+        import torch
+        torch.save(weights, weights_path)
+        logging.info(f"权重已保存到: {weights_path} ({len(weights)} 个张量)")
+
+        # tokenizer 优先用显式名称，其次用 HF 模型名
+        tokenizer_name = tokenizer_name or hf_model_name
+        if tokenizer_name:
+            logging.info(f"从 Hugging Face 加载 tokenizer: {tokenizer_name}")
+            tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer_name, trust_remote_code=True
+            )
             tokenizer.save_pretrained(str(output_path))
             logging.info(f"Tokenizer 已保存到: {output_path}")
-        except Exception as e:
-            logging.error(f"无法加载 tokenizer: {e}")
-            raise
-
-        # 使用 llama.cpp-to-hf 进行转换
-        logging.info("使用 llama.cpp-to-hf 转换模型权重...")
-
-        # 检查转换脚本
-        convert_script = converter_dir / "convert.py"
-        if not convert_script.exists():
-            logging.error(f"转换脚本不存在: {convert_script}")
-            raise RuntimeError("llama.cpp-to-hf 工具安装不完整")
-
-        # 执行转换
-        returncode, _, stderr = run_command(
-            ["python", str(convert_script), str(gguf_path), str(output_path)]
-        )
-
-        if returncode != 0:
-            logging.error(f"转换失败: {stderr}")
-            raise RuntimeError(f"llama.cpp-to-hf 转换失败，返回码: {returncode}")
-
-        # 验证转换结果
-        converted_files = list(output_path.glob("*.safetensors")) + list(output_path.glob("*.bin"))
-        if not converted_files:
-            logging.warning("未找到转换后的模型权重文件")
         else:
-            logging.info(f"转换完成，生成的模型文件: {[f.name for f in converted_files]}")
+            logging.warning("未提供 tokenizer 名称，仅输出配置与权重")
 
         logging.info(f"完整转换成功！输出目录: {output_path}")
 
@@ -562,76 +618,45 @@ def convert_gguf_to_hf(
     """
     try:
         if use_full_conversion:
-            # 使用完整的 llama.cpp-to-hf 工具链
             logging.info("使用完整转换模式...")
             convert_gguf_to_hf_complete(
                 gguf_path, output_path, hf_model_name, tokenizer_name, force_install
             )
         else:
-            # 使用简化转换模式
             logging.info("使用简化转换模式...")
             from transformers import AutoTokenizer
-            from llama_cpp import Llama
 
-            # 如果没有指定 tokenizer 名称，尝试从模型名称推断
-            if tokenizer_name is None:
-                if hf_model_name:
-                    tokenizer_name = hf_model_name
-                else:
-                    raise ValueError("需要指定 Hugging Face 模型名称以加载 tokenizer")
+            _enable_bundled_gguf()
+            from transformers.modeling_gguf_pytorch_utils import load_gguf_checkpoint
 
-            # 加载 tokenizer
-            logging.info(f"从 Hugging Face 加载 tokenizer: {tokenizer_name}")
-            try:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
-            except Exception as e:
-                logging.error(f"无法加载 tokenizer: {e}")
-                raise
-
-            # 加载 GGUF 模型
-            logging.info(f"加载 GGUF 模型: {gguf_path}")
-            llm = Llama(
-                model_path=str(gguf_path),
-                n_gpu_layers=-1,
-                verbose=False
-            )
-
-            # 获取模型配置
-            model_config = {
-                "architectures": ["LlamaForCausalLM"],
-                "hidden_size": llm.model.params.n_embd,
-                "num_hidden_layers": llm.model.params.n_layer,
-                "num_attention_heads": llm.model.params.n_head,
-                "vocab_size": llm.model.params.n_vocab,
-                "rms_norm_eps": llm.model.params.f_norm_eps,
-                "max_position_embeddings": llm.model.params.n_ctx,
-                "torch_dtype": "float16",
-                "transformers_version": "4.36.0"
-            }
-
+            parsed = load_gguf_checkpoint(str(gguf_path), return_tensors=False)
+            model_config = dict(parsed["config"])
+            model_config.pop("_model_name_or_path", None)
+            model_config.setdefault("architectures", [
+                f"{model_config['model_type'].capitalize()}ForCausalLM"
+            ])
             logging.info(f"模型配置: {model_config}")
 
-            # 保存 tokenizer
             output_path = Path(output_path)
             output_path.mkdir(parents=True, exist_ok=True)
-
-            logging.info(f"保存 tokenizer 到: {output_path}")
-            tokenizer.save_pretrained(str(output_path))
-
-            # 保存配置文件
-            config_path = output_path / "config.json"
-            with open(config_path, 'w', encoding='utf-8') as f:
+            with open(output_path / "config.json", "w", encoding="utf-8") as f:
                 json.dump(model_config, f, indent=2)
 
-            logging.info(f"配置文件已保存到: {config_path}")
+            tokenizer_name = tokenizer_name or hf_model_name
+            if tokenizer_name:
+                tokenizer = AutoTokenizer.from_pretrained(
+                    tokenizer_name, trust_remote_code=True
+                )
+                tokenizer.save_pretrained(str(output_path))
+            else:
+                logging.warning("未提供 tokenizer 名称，仅输出配置")
+
             logging.warning("简化模式未转换模型权重文件。使用 --full-conversion 进行完整转换。")
 
     except ImportError:
         raise RuntimeError(
-            "GGUF 转换需要 llama-cpp-python 库。\n"
-            "请运行: pip install llama-cpp-python\n"
-            "或者: CMAKE_ARGS=\"-DGGML_CUDA=on\" pip install "
-            "llama-cpp-python (支持 CUDA)"
+            "GGUF 简化转换需要 transformers 与 vendored gguf-py；"
+            "请确认 .llama-tools/llama.cpp/gguf-py 存在。"
         ) from None
     except Exception as e:
         logging.error(f"GGUF 转换失败: {e}")
@@ -643,7 +668,8 @@ def convert_safetensors_to_hf(
     output_path,
     hf_model_name=None,
     tokenizer_name=None,
-    use_full_conversion=True
+    use_full_conversion=True,
+    model_format=None
 ):
     """
     将 SafeTensors 格式模型转换为 Hugging Face 格式
@@ -660,27 +686,22 @@ def convert_safetensors_to_hf(
 
         logging.info("开始转换 SafeTensors 模型...")
 
-        # 确定使用的 tokenizer
         if tokenizer_name is None:
             tokenizer_name = hf_model_name
         if tokenizer_name is None:
             raise ValueError("需要指定 Hugging Face 模型名称以加载 tokenizer")
 
-        # 加载 tokenizer
         logging.info(f"从 Hugging Face 加载 tokenizer: {tokenizer_name}")
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
 
-        # 创建输出目录
         output_path = Path(output_path)
         output_path.mkdir(parents=True, exist_ok=True)
 
-        # 根据转换模式选择不同的处理方式
         if use_full_conversion and hf_model_name:
-            # 完整转换模式：加载模型结构和配置
             logging.info(f"从 Hugging Face 加载模型配置: {hf_model_name}")
             config = AutoConfig.from_pretrained(hf_model_name, trust_remote_code=True)
 
-            # 加载模型结构（不加载权重，仅获取配置）
+            # 仅获取配置，不加载权重
             logging.info("加载模型结构...")
             try:
                 model = AutoModelForCausalLM.from_pretrained(
@@ -694,34 +715,39 @@ def convert_safetensors_to_hf(
                 logging.warning(f"无法加载模型结构: {e}，使用基础配置")
                 model = None
         else:
-            # 简化模式：仅复制文件并保存基础配置
             logging.info("使用简化转换模式，仅复制文件...")
             model = None
 
-            # 加载模型配置（如果可用）
             if hf_model_name:
                 logging.info(f"从 Hugging Face 加载模型配置: {hf_model_name}")
                 config = AutoConfig.from_pretrained(hf_model_name, trust_remote_code=True)
             else:
-                # 如果没有指定 HF 模型名称，尝试从模型文件推断
                 logging.warning("未指定 Hugging Face 模型名称，尝试从模型文件加载配置...")
                 model_path = model_files[0].parent
                 config = AutoConfig.from_pretrained(str(model_path), trust_remote_code=True)
 
-        # 复制模型文件（两种模式共用）
+        # sha256 命名的 blob 没有合法扩展名，按检测到的格式写成 HF 可加载的文件名
         logging.info(f"复制模型文件到: {output_path}")
-        for model_file in model_files:
-            dest = output_path / model_file.name
+        for index, model_file in enumerate(model_files):
+            if SHA256_PATTERN.match(model_file.name) or not model_file.suffix:
+                fmt = model_format or detect_model_format(model_file)
+                if fmt == "safetensors":
+                    name = "model.safetensors" if index == 0 else \
+                        f"model-{index}.safetensors"
+                else:
+                    name = "pytorch_model.bin" if index == 0 else \
+                        f"pytorch_model-{index}.bin"
+                dest = output_path / name
+            else:
+                dest = output_path / model_file.name
             shutil.copy2(str(model_file), str(dest))
-            logging.info(f"已复制: {model_file.name}")
+            logging.info(f"已复制: {model_file.name} → {dest.name}")
 
-        # 保存 tokenizer 和配置
         logging.info("保存 tokenizer 和配置...")
         tokenizer.save_pretrained(str(output_path))
         config.save_pretrained(str(output_path))
 
         if model is not None:
-            # 完整转换模式额外保存模型配置
             model.config.save_pretrained(str(output_path))
             logging.info(f"模型配置已保存到: {output_path}")
 
@@ -754,17 +780,14 @@ def convert_ollama_model(
         force_install: 强制重新安装转换工具
     """
     try:
-        # 查找 Ollama 模型文件
         logging.info(f"查找 Ollama 模型: {ollama_model_name}")
         model_info = find_ollama_model_files(ollama_model_name)
 
-        # 如果指定了格式且与检测到的格式不一致，尝试转换
         if model_format and model_info["format"] != model_format:
             logging.warning(
                 f"指定的格式 '{model_format}' 与检测到的格式 '{model_info['format']}' 不一致，"
                 f"将尝试从模型目录中查找 {model_format} 文件"
             )
-            # 尝试从 manifest 路径查找父目录并搜索指定格式
             if "manifest" in model_info and model_info["manifest"]:
                 search_dir = model_info["manifest"].parent.parent.parent.parent
                 try:
@@ -774,7 +797,6 @@ def convert_ollama_model(
                 except FileNotFoundError:
                     pass
 
-        # 根据格式进行转换
         detected_format = model_info["format"]
         model_files = model_info["files"]
 
@@ -796,7 +818,8 @@ def convert_ollama_model(
                 output_path,
                 hf_model_name=hf_model_name,
                 tokenizer_name=tokenizer_name,
-                use_full_conversion=use_full_conversion
+                use_full_conversion=use_full_conversion,
+                model_format=detected_format
             )
         else:
             raise ValueError(f"不支持的模型格式: {detected_format}")
@@ -806,69 +829,61 @@ def convert_ollama_model(
         raise
 
 
+def _detect_by_magic(path):
+    """按文件头识别模型格式；无法识别返回 None。"""
+    with open(path, "rb") as f:
+        head = f.read(8)
+
+    if head.startswith(b"GGUF"):
+        return "gguf"
+
+    # safetensors: 前 8 字节为小端 JSON 头长度，紧随其后是 JSON 元数据
+    if len(head) == 8:
+        header_len = struct.unpack("<Q", head)[0]
+        if 0 < header_len < 100 * 1024 * 1024:
+            with open(path, "rb") as f:
+                f.seek(8)
+                meta_bytes = f.read(header_len)
+            try:
+                meta = json.loads(meta_bytes.decode("utf-8"))
+                if isinstance(meta, dict) and meta:
+                    first = next(iter(meta.values()))
+                    if isinstance(first, dict) and \
+                            {"dtype", "shape", "data_offsets"} <= first.keys():
+                        return "safetensors"
+            except (ValueError, UnicodeDecodeError):
+                pass
+
+    # torch.save 产出可能是 zip 或 pickle 协议 2/4/5
+    if head.startswith(b"PK\x03\x04") or head[:2] in \
+            (b"\x80\x02", b"\x80\x04", b"\x80\x05"):
+        return "bin"
+
+    return None
+
+
 def detect_model_format(model_file_path):
     """
-    检测模型文件的格式
+    检测模型文件格式：先按扩展名，再按文件头。
 
-    Args:
-        model_file_path: 模型文件路径
-
-    Returns:
-        模型格式字符串 (gguf/safetensors/bin/pt)
+    sha256 命名的文件（Ollama blob，含 `sha256-` 前缀）没有扩展名，
+    一律按文件头判断 gguf / safetensors / bin。
     """
     model_file_path = Path(model_file_path)
-
-    # 首先检查文件扩展名
-    suffix = model_file_path.suffix.lower()
-    if suffix:
-        if suffix == ".gguf":
-            return "gguf"
-        elif suffix == ".safetensors":
-            return "safetensors"
-        elif suffix == ".bin":
-            return "bin"
-        elif suffix == ".pt":
-            return "pt"
-
-    # 如果没有扩展名或扩展名不识别，检查文件名是否为 sha256 格式
-    # sha256 格式: 64 个十六进制字符
     filename = model_file_path.name
-    if SHA256_PATTERN.match(filename):
-        # 可能是 Ollama 的 blob 文件，尝试读取文件头判断格式
-        logging.info(f"文件名 '{filename}' 符合 sha256 格式，尝试检测文件类型...")
 
-        try:
-            with open(model_file_path, 'rb') as f:
-                # 读取文件头
-                header = f.read(4)
+    suffix = model_file_path.suffix.lower()
+    if suffix in (".gguf", ".safetensors", ".bin", ".pt"):
+        return suffix[1:]
 
-                # GGUF 文件头标识: 'GGUF' (0x4755 7546)
-                if header == b'GGUF':
-                    logging.info("检测为 GGUF 格式")
-                    return "gguf"
+    if SHA256_PATTERN.match(filename) or not suffix:
+        logging.info("文件名 '%s' 无有效扩展名，按文件头检测格式...", filename)
+        detected = _detect_by_magic(model_file_path)
+        if detected:
+            logging.info("检测为 %s 格式", detected)
+            return detected
+        raise ValueError(f"无法从文件头识别模型格式: {filename}")
 
-                # SafeTensors 文件头标识: JSON 格式
-                elif header.startswith(b'{'):
-                    logging.info("检测为 SafeTensors 格式")
-                    return "safetensors"
-
-                # PyTorch bin 文件通常以特定的魔数开头
-                # 尝试更多字节检测
-                f.seek(0)
-                header_8 = f.read(8)
-                if header_8.startswith(b'\x80\x02') or header_8.startswith(b'PK\x03\x04'):
-                    logging.info("检测为 PyTorch 格式")
-                    return "bin"
-
-                # 默认假设为 GGUF（Ollama blob 最常见）
-                logging.warning("无法明确检测文件格式，假设为 GGUF 格式")
-                return "gguf"
-
-        except Exception as e:
-            logging.warning(f"读取文件头失败: {e}，默认假设为 GGUF 格式")
-            return "gguf"
-
-    # 如果都不是，抛出错误
     raise ValueError(f"无法识别的模型文件格式: {filename}")
 
 
@@ -897,13 +912,11 @@ def convert_model_file(
         if not model_file_path.exists():
             raise FileNotFoundError(f"模型文件不存在: {model_file_path}")
 
-        # 检测模型格式
         model_format = detect_model_format(model_file_path)
 
         logging.info(f"检测到模型格式: {model_format}")
         logging.info(f"模型文件: {model_file_path}")
 
-        # 根据格式进行转换
         if model_format == "gguf":
             convert_gguf_to_hf(
                 model_file_path,
@@ -918,7 +931,8 @@ def convert_model_file(
                 [model_file_path],
                 output_path,
                 hf_model_name=hf_model_name,
-                tokenizer_name=tokenizer_name
+                tokenizer_name=tokenizer_name,
+                model_format=model_format
             )
         else:
             raise ValueError(f"不支持的模型格式: {model_format}")
@@ -928,13 +942,121 @@ def convert_model_file(
         raise
 
 
+def _write_modelfile(path, gguf_path, args):
+    """按结构化参数生成 Modelfile，不接受用户提供的原始 Modelfile。"""
+    lines = [f"FROM {gguf_path}"]
+    if args.template:
+        lines.extend(["", f'TEMPLATE """{args.template}"""'])
+    if args.system:
+        lines.extend(["", f'SYSTEM """{args.system}"""'])
+    for param in args.parameter:
+        key, value = param.split("=", 1)
+        lines.append(f"PARAMETER {key} {value}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    logging.info("Modelfile 已生成: %s", path)
+
+
+def _prepare_modelfile(args):
+    """在 GGUF 旁生成 Modelfile（--no-create 时也会保留，便于手工导入）。"""
+    modelfile = Path(args.outfile).with_suffix(".Modelfile")
+    _validate_safe_path(modelfile)
+    _write_modelfile(modelfile, args.outfile, args)
+    return modelfile
+
+
+def _validate_to_ollama_args(args):
+    """反向转换参数校验：HF 来源、目标模型名、输出 GGUF 与解释器。"""
+    if args.hf_model:
+        _validate_hf_repo(args.hf_model)
+    else:
+        hf_dir = Path(args.hf_dir).resolve()
+        if not hf_dir.is_dir():
+            raise FileNotFoundError(f"HF 模型目录不存在: {hf_dir}")
+        _validate_safe_path(hf_dir)
+        if not (hf_dir / "config.json").is_file():
+            raise FileNotFoundError(f"HF 模型目录缺少 config.json: {hf_dir}")
+
+    if args.remote and not args.hf_model:
+        raise ValueError("--remote 只能与 --hf-model 一起使用")
+
+    _validate_model_name(args.ollama_model, "Ollama 模型名", _OLLAMA_MODEL_PATTERN)
+
+    outfile = Path(args.outfile).resolve()
+    _validate_safe_path(outfile)
+    if outfile.suffix.lower() != ".gguf":
+        raise ValueError("--outfile 必须以 .gguf 结尾")
+    args.outfile = str(outfile)
+
+    args.python = _resolve_python(args.python)
+    if args.system:
+        _validate_block(args.system, "--system")
+    if args.template:
+        _validate_block(args.template, "--template")
+    for param in args.parameter:
+        parts = param.split("=", 1)
+        if len(parts) != 2 or not _PARAM_KEY_PATTERN.match(parts[0]):
+            raise ValueError(f"非法的 --parameter: {param!r}，应形如 KEY=VALUE")
+        if not parts[1] or any(token in parts[1] for token in _BLOCK_FORBIDDEN):
+            raise ValueError(f"非法的 --parameter 值: {param!r}")
+
+
+def convert_hf_to_gguf_and_ollama(args):
+    """反向流程：HF 仓库/目录 → GGUF → Ollama 模型。"""
+    converter_dir = install_llama_cpp_converter()
+    if converter_dir is None:
+        raise RuntimeError("无法定位 llama.cpp 转换工具")
+
+    converter = converter_dir / "convert_hf_to_gguf.py"
+    if not converter.is_file():
+        raise FileNotFoundError(f"转换脚本不存在: {converter}")
+
+    source = args.hf_model if args.hf_model else str(Path(args.hf_dir).resolve())
+    command = [
+        args.python, str(converter), source,
+        "--outfile", args.outfile,
+        "--outtype", args.outtype,
+    ]
+    if args.remote:
+        command.append("--remote")
+    if args.verbose:
+        command.append("--verbose")
+
+    logging.info("HF → GGUF 转换开始: %s → %s", source, args.outfile)
+    returncode, _, stderr = run_command(command)
+    if returncode != 0:
+        raise RuntimeError(f"convert_hf_to_gguf.py 失败（{returncode}）: {stderr}")
+
+    result = Path(args.outfile)
+    if not result.is_file() or result.stat().st_size == 0:
+        raise RuntimeError(f"未生成有效的 GGUF 文件: {result}")
+    logging.info("GGUF 已生成: %s (%d bytes)", result, result.stat().st_size)
+
+    modelfile = _prepare_modelfile(args)
+    if args.no_create:
+        logging.info("已跳过 ollama create，可用该文件手工创建模型")
+        return modelfile
+
+    returncode, _, stderr = run_command(
+        ["ollama", "create", args.ollama_model, "-f", str(modelfile)]
+    )
+    if returncode != 0:
+        raise RuntimeError(f"ollama create 失败（{returncode}）: {stderr}")
+    logging.info("Ollama 模型已创建: %s", args.ollama_model)
+    return modelfile
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="将本地 Ollama 模型或模型文件转换为 Hugging Face 格式"
+        description="Ollama / GGUF 与 Hugging Face 双向转换"
     )
 
-    # 创建互斥参数组：--ollama-model 和 --model-file
-    source_group = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument(
+        "--to-ollama",
+        action="store_true",
+        help="反向转换：HF 仓库/目录 → GGUF → Ollama 模型"
+    )
+
+    source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
         "--ollama-model",
         type=str,
@@ -949,8 +1071,7 @@ def main():
     parser.add_argument(
         "--output",
         type=str,
-        required=True,
-        help="输出目录路径 (Hugging Face 格式)"
+        help="输出目录路径 (Hugging Face 格式，to-hf 模式必填)"
     )
     parser.add_argument(
         "--hf-model",
@@ -990,29 +1111,81 @@ def main():
         help="显示详细日志"
     )
 
+    reverse = parser.add_argument_group("反向转换（--to-ollama）")
+    reverse.add_argument(
+        "--hf-dir", type=str,
+        help="本地 Hugging Face 模型目录（需含 config.json）"
+    )
+    reverse.add_argument(
+        "--remote", action="store_true",
+        help="convert_hf_to_gguf.py 远程读取 safetensors，需配合 --hf-model"
+    )
+    reverse.add_argument(
+        "--outfile", type=str,
+        help="GGUF 输出文件路径，必须以 .gguf 结尾"
+    )
+    reverse.add_argument(
+        "--outtype", choices=_OUTTYPE_CHOICES, default="auto",
+        help="GGUF 张量类型（默认 auto）"
+    )
+    reverse.add_argument(
+        "--python", default=sys.executable,
+        help="运行转换脚本的解释器（需为 python / python3，默认当前解释器）"
+    )
+    reverse.add_argument(
+        "--system", help="写入 Modelfile 的 SYSTEM 文本（不含换行）"
+    )
+    reverse.add_argument(
+        "--template", help="写入 Modelfile 的 TEMPLATE 文本（不含换行）"
+    )
+    reverse.add_argument(
+        "--parameter", action="append", default=[], metavar="KEY=VALUE",
+        help="写入 Modelfile 的 PARAMETER，可重复指定"
+    )
+    reverse.add_argument(
+        "--no-create", action="store_true",
+        help="只产出 GGUF 与 Modelfile，不调用 ollama create"
+    )
+
     args = parser.parse_args()
 
-    # 参数校验（模型名白名单 + 路径安全性），失败直接非零退出，不做任何转换
+    # 按方向分别做参数校验，失败直接非零退出，不做任何转换
     try:
-        _validate_cli_args(args)
+        if args.to_ollama:
+            _validate_to_ollama_args(args)
+        else:
+            if not args.ollama_model and not args.model_file:
+                parser.error("to-hf 需要 --ollama-model 或 --model-file")
+            if not args.output:
+                parser.error("to-hf 需要 --output")
+            _validate_cli_args(args)
     except (ValueError, FileNotFoundError) as e:
         print(f"参数校验失败: {e}", file=sys.stderr)
         sys.exit(2)
 
-    # 确定转换模式
-    use_full_conversion = args.full_conversion and not args.simple_conversion
-
-    # 设置日志
     setup_logging(args.verbose)
 
-    # 执行转换
     logging.info("=" * 60)
-    logging.info("Ollama 模型转换工具")
+    logging.info("模型双向转换工具")
     logging.info("=" * 60)
+
+    if args.to_ollama:
+        try:
+            logging.info("方向: Hugging Face → GGUF → Ollama")
+            modelfile = convert_hf_to_gguf_and_ollama(args)
+            logging.info("=" * 60)
+            logging.info("转换完成！GGUF: %s", args.outfile)
+            logging.info("Modelfile: %s", modelfile)
+            logging.info("=" * 60)
+        except Exception as e:
+            logging.error(f"转换过程出错: {e}")
+            sys.exit(1)
+        return
+
+    use_full_conversion = args.full_conversion and not args.simple_conversion
 
     try:
         if args.model_file:
-            # 直接转换模型文件
             convert_model_file(
                 args.model_file,
                 args.output,
@@ -1022,7 +1195,6 @@ def main():
                 force_install=args.force_install
             )
         else:
-            # 通过 Ollama 查找并转换
             convert_ollama_model(
                 ollama_model_name=args.ollama_model,
                 output_path=args.output,

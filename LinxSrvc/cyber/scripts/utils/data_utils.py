@@ -2,17 +2,12 @@
 import re
 
 def clean_text(text):
-    """基础清洗：去除多余空格、表情符号等"""
     text = re.sub(r'\s+', ' ', text)
-    text = re.sub(r'\[.*?\]', '', text)  # 去除表情符号标记
+    text = re.sub(r'\[.*?\]', '', text)
     return text.strip()
 
 def convert_raw_to_sharegpt(raw_lines, self_name='我', other_name='对方'):
-    """将简单的交替对话转换为ShareGPT格式
-
-    空行视为会话分隔；每组对话必须从「我」开始（human 在前），
-    对方单独开头的消息和会话末尾未配对的半轮会被丢弃。
-    """
+    """按空行分段，将「我」开头的交替对话转为 ShareGPT，丢弃未配对的半轮"""
     conversations = []
     current_conv = []
     for line in raw_lines:
@@ -28,7 +23,7 @@ def convert_raw_to_sharegpt(raw_lines, self_name='我', other_name='对方'):
         if not current_conv and role == 'gpt':
             continue  # 从对方开口的会话，跳过这轮
         current_conv.append({"from": role, "value": content})
-        # 假设每两轮为一个完整对话，可根据实际调整
+        # 每两条消息组成一轮完整对话
         if len(current_conv) >= 2:
             conversations.append({"conversations": current_conv})
             current_conv = []
