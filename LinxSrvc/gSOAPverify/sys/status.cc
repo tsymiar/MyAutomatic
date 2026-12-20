@@ -109,10 +109,10 @@ int detect_eth_cable(const char* ifname)
     memset(&ifr, 0, sizeof(ifr));
     // snprintf 已按 IFNAMSIZ 截断，不要尝试改写入参（ifname 是 const）
     snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
-    struct ethtool_value ethval;
+    struct sys_ethtool_value ethval;
     memset(&ethval, 0, sizeof(ethval));
     ethval.cmd = ETHTOOL_GLINK_VAL;
-    ifr.ifr_data = (caddr_t)&ethval;
+    ifr.ifr_data = reinterpret_cast<char*>(&ethval);
 
     if (ioctl(fd, SIOCETHTOOL_CMD, &ifr) == 0) {
         fprintf(stdout, "Link detecting %s\n", ethval.data ? "OK" : "fail");

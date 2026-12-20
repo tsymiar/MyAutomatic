@@ -56,7 +56,8 @@ int main(int argc, char* argv[])
     phy_params.phys_addr = strtoul(argv[1], NULL, 16);
     phy_params.total_size = strtoul(argv[2], NULL, 16);
     if (phy_params.phys_addr == 0 || phy_params.total_size == 0) {
-        fprintf(stderr, "物理地址或总大小不合法: %lu, %lu.\n", phy_params.phys_addr, phy_params.total_size);
+        fprintf(stderr, "Invalid physical address or total size: %lu, %lu.\n",
+            phy_params.phys_addr, phy_params.total_size);
         return -1;
     }
 
@@ -64,7 +65,7 @@ int main(int argc, char* argv[])
     if (argc > 3) {
         chunk_size = strtoul(argv[3], NULL, 16);
         if (chunk_size == 0 || chunk_size > phy_params.total_size) {
-            fprintf(stderr, "单次写入长度不合法: %lu.\n", chunk_size);
+            fprintf(stderr, "Invalid chunk size: %lu.\n", chunk_size);
             return -1;
         }
     }
@@ -72,7 +73,7 @@ int main(int argc, char* argv[])
         char* tail = NULL;
         long parsed = strtol(argv[4], &tail, 10);
         if (*tail != '\0' || parsed < 1 || parsed > MAX_FILES) {
-            fprintf(stderr, "文件数量不合法: %s.\n", argv[4]);
+            fprintf(stderr, "Invalid file count: %s.\n", argv[4]);
             return -1;
         }
         maxfiles = (int)parsed;
@@ -80,19 +81,19 @@ int main(int argc, char* argv[])
 
     fids = calloc((size_t)maxfiles, sizeof(*fids));
     if (fids == NULL) {
-        perror("分配文件句柄数组失败");
+        perror("Failed to allocate file descriptor array");
         return -1;
     }
 
     dev_fd = open(DEVICE_NAME, O_RDWR);
     if (dev_fd < 0) {
-        perror("打开设备节点("DEVICE_NAME")失败");
+        perror("Failed to open device node "DEVICE_NAME);
         free(fids);
         return -1;
     }
 
     if (ioctl(dev_fd, IOCTL_SET_PHY_ADDR, &phy_params) < 0) {
-        perror("设置物理地址失败");
+        perror("Failed to set physical address");
         close(dev_fd);
         free(fids);
         return -1;
@@ -104,14 +105,14 @@ int main(int argc, char* argv[])
         snprintf(filename, sizeof(filename), "file%d.bin", i);
         int fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
-            perror("打开输出文件失败");
+            perror("Failed to open output file");
             close(dev_fd);
             free(fids);
             return -1;
         }
         added_fd = fd;
         if (ioctl(dev_fd, IOCTL_ADD_USER_FD, &added_fd) < 0) {
-            perror("设置文件句柄失败");
+            perror("Failed to register file descriptor");
             close(fd);
             close(dev_fd);
             free(fids);
@@ -121,6 +122,7 @@ int main(int argc, char* argv[])
         close(fd);
     }
 
+    int write_failed = 0;
     start = getUsecTime();
     for (int i = 0; i < maxfiles; i++) {
         for (size_t offset = 0; offset < phy_params.total_size; offset += chunk_size) {
@@ -131,29 +133,34 @@ int main(int argc, char* argv[])
             chunk_params.chunk_size = (phy_params.total_size - offset) < chunk_size ?
                 (phy_params.total_size - offset) : chunk_size;
             if (ioctl(dev_fd, IOCTL_WRITE_CHUNK, &chunk_params) < 0) {
-                perror("写入数据块失败");
+                perror("Failed to write chunk");
+                write_failed = 1;
                 break;
             }
         }
     }
     elapsed = getUsecTime() - start;
-    if (elapsed == 0) {
-        printf("%lu 字节已写入，速度为 N/A.\n", phy_params.total_size);
+    unsigned long long total_written =
+        (unsigned long long)phy_params.total_size * (unsigned long long)maxfiles;
+    if (write_failed) {
+        printf("Write interrupted: some chunks failed.\n");
+    } else if (elapsed == 0) {
+        printf("%llu bytes written, speed N/A.\n", total_written);
     } else {
-        printf("%lu 字节已写入，速度为 %.3f M/s.\n",
-            phy_params.total_size,
-            (phy_params.total_size * 1.f) / (float)elapsed * 0x100000 / 1000000.f);
+        printf("%llu bytes written, speed %.3f MiB/s.\n",
+            total_written,
+            ((double)total_written / (1024.0 * 1024.0)) / ((double)elapsed / 1000000.0));
     }
 
     for (int i = 0; i < maxfiles; i++) {
         if (ioctl(dev_fd, IOCTL_SYNC_FILE, &fids[i]) < 0) {
-            perror("文件刷盘失败");
+            perror("Failed to sync file");
             close(dev_fd);
             free(fids);
             return -1;
         }
         if (ioctl(dev_fd, IOCTL_CLOSE_FILE, &fids[i]) < 0) {
-            perror("文件关闭失败");
+            perror("Failed to close file");
             close(dev_fd);
             free(fids);
             return -1;

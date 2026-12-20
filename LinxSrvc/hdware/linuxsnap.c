@@ -84,7 +84,7 @@ int snap_init_dev(snap_device* snap_dev, image_pixel img_size, char* device)
     int val;
 
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     memset(snap_dev, 0, sizeof(*snap_dev));
@@ -117,7 +117,7 @@ int snap_init_dev(snap_device* snap_dev, image_pixel img_size, char* device)
 int snap_get_capability(snap_device* snap_dev)
 {
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     if (ioctl(snap_dev->v4l_fd, VIDIOC_QUERYCAP, &snap_dev->capability) < 0) {
@@ -136,7 +136,7 @@ int snap_get_pixel_format(snap_device* snap_dev)
     int saved_fd;
 
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     saved_fd = snap_dev->v4l_fd;
@@ -167,7 +167,7 @@ int snap_set_pixel_format(snap_device* snap_dev, image_pixel img_size)
     int val;
 
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     memset(&snap_dev->format, 0, sizeof(snap_dev->format));
@@ -195,7 +195,7 @@ int snap_set_pixel_format(snap_device* snap_dev, image_pixel img_size)
 int snap_try_format(snap_device* snap_dev, __u32 format)
 {
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     if (snap_dev->v4l_fd < 0) {
@@ -213,14 +213,14 @@ int snap_try_format(snap_device* snap_dev, __u32 format)
 int snap_request_buffers(snap_device* snap_dev, __u32 count)
 {
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     snap_dev->req.count = count;
     snap_dev->req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     snap_dev->req.memory = V4L2_MEMORY_MMAP;
     if (-1 == ioctl(snap_dev->v4l_fd, VIDIOC_REQBUFS, &snap_dev->req)) {
-        perror("Alloc buffer memory issue");
+        perror("snap_request_buffers VIDIOC_REQBUFS fail");
         return 0;
     }
     snap_dev->buffer = (struct _st_buf*)calloc(snap_dev->req.count, sizeof(*snap_dev->buffer));
@@ -237,7 +237,7 @@ unsigned int snap_mapping_buffers(snap_device* snap_dev, __u32 count)
     int reqcount;
 
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return 0;
     }
     reqcount = snap_request_buffers(snap_dev, count);
@@ -251,7 +251,7 @@ unsigned int snap_mapping_buffers(snap_device* snap_dev, __u32 count)
         snap_dev->argp.index = i;
         // query buffer to get start of hardware address
         if (-1 == ioctl(snap_dev->v4l_fd, VIDIOC_QUERYBUF, &snap_dev->argp)) {
-            perror("Trans VIDIOC_REQBUFS buffer to point fail");
+            perror("snap_mapping_buffers VIDIOC_QUERYBUF fail");
             goto fail;
         }
         snap_dev->buffer[i].size = snap_dev->argp.length;
@@ -285,7 +285,7 @@ int snap_set_buffer_queue(snap_device* snap_dev, __u32 count)
     int set;
 
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     for (set = 0; set < (int)count; set++) {
@@ -294,7 +294,7 @@ int snap_set_buffer_queue(snap_device* snap_dev, __u32 count)
         snap_dev->argp.memory = V4L2_MEMORY_MMAP;
         snap_dev->argp.index = (unsigned)set;
         if (-1 == ioctl(snap_dev->v4l_fd, VIDIOC_QBUF, &snap_dev->argp)) {
-            perror("Get data from buffer issue");
+            perror("snap_set_buffer_queue VIDIOC_QBUF fail");
             return -1;
         }
     }
@@ -315,11 +315,10 @@ int snap_save_image_frame(snap_device* snap_dev, const char* prefix)
     ssize_t written = 0;
     int rc = -1;
     unsigned int i;
-    void* first_start = NULL;
     int requeue = 0;
 
     if (snap_dev == NULL) {
-        perror("snap_device is null!");
+        fprintf(stderr, "snap_device is null!\n");
         return -1;
     }
     if (snap_dev->v4l_fd < 0 || snap_dev->buffer == NULL || snap_dev->req.count == 0) {
@@ -330,7 +329,6 @@ int snap_save_image_frame(snap_device* snap_dev, const char* prefix)
         fprintf(stderr, "invalid or too long prefix\n");
         goto cleanup;
     }
-    first_start = snap_dev->buffer[0].start;
 
     CLEAR(snap_dev->argp);
     snap_dev->argp.type = type;
@@ -358,7 +356,7 @@ int snap_save_image_frame(snap_device* snap_dev, const char* prefix)
     snap_dev->argp.type = type;
     snap_dev->argp.memory = V4L2_MEMORY_MMAP;
     if (-1 == ioctl(snap_dev->v4l_fd, VIDIOC_DQBUF, &snap_dev->argp)) {
-        perror("Put data back to buffer issue");
+        perror("snap_save_image_frame VIDIOC_DQBUF fail");
         goto cleanup;
     }
     index = snap_dev->argp.index;
@@ -385,19 +383,21 @@ int snap_save_image_frame(snap_device* snap_dev, const char* prefix)
     if (to_write > snap_dev->buffer[index].size)
         to_write = snap_dev->buffer[index].size;
     written = write_full(yuv, snap_dev->buffer[index].start, to_write);
-    if (written < 0 || (size_t)written != to_write)
+    if (written < 0)
+        fprintf(stderr, "write picture to %s fail\n", file);
+    else if ((size_t)written != to_write)
         fprintf(stderr, "write picture to %s incomplete\n", file);
     close(yuv);
     requeue = 1;
     rc = (int)written;
 
     if (-1 == ioctl(snap_dev->v4l_fd, VIDIOC_QBUF, &snap_dev->argp)) {
-        perror("Re-get buffer data issue");
+        perror("snap_save_image_frame VIDIOC_QBUF fail");
         rc = -3;
         goto cleanup;
     }
     requeue = 0;
-    fprintf(stdout, "Save picture as [ %s ](0x%p).\n", file, first_start);
+    fprintf(stdout, "Save picture as [ %s ](0x%p).\n", file, snap_dev->buffer[index].start);
 
 cleanup:
     if (requeue)
@@ -414,7 +414,7 @@ cleanup:
 int snap_close_dev(snap_device* snap_dev)
 {
     if (snap_dev == NULL || snap_dev->v4l_fd < 0) {
-        fprintf(stdout, "Not avalid to close device!\n");
+        fprintf(stdout, "Not valid to close device!\n");
         return -1;
     }
     if (close(snap_dev->v4l_fd) < 0) {

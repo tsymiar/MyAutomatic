@@ -43,6 +43,8 @@ build_app() {
     mkdir -p "${SCRIPT_DIR}/${APP_BUNDLE}/Contents/Resources"
 
     cp "${BINARY}" "${SCRIPT_DIR}/${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+    cp "${SCRIPT_DIR}/Resources/AppIcon.icns" \
+        "${SCRIPT_DIR}/${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
     # Generate Info.plist
     cat > "${SCRIPT_DIR}/${APP_BUNDLE}/Contents/Info.plist" << 'PLIST'
@@ -62,6 +64,8 @@ build_app() {
     <string>FileTransfer</string>
     <key>CFBundleDisplayName</key>
     <string>FileTransfer</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

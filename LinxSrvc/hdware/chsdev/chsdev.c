@@ -46,7 +46,7 @@ static ssize_t chs_dev_read(struct file* flip, char* buf, size_t len, loff_t* of
     }
     mutex_unlock(&chsDat_lock);
 
-    printk("chs_dev_read len = %zu.\n", count);
+    printk("chs_dev_read len = %zu, count = %zu.\n", len, count);
     return count;
 }
 
@@ -65,9 +65,9 @@ static ssize_t chs_dev_write(struct file* flip, const char* buf, size_t len, lof
         return -EFAULT;
     }
     chsDat[count] = '\0';
+    printk("chs_dev_write [%s].\n", chsDat);
     mutex_unlock(&chsDat_lock);
 
-    printk("chs_dev_write [%s].\n", chsDat);
     return count;
 }
 
@@ -115,22 +115,21 @@ static int __init device_init(void)
         devNo = MKDEV(majNo, minNo);   //主次设备号合成一个dev_t类型
         stat = register_chrdev_region(devNo, DEVICE_NUMBER, DEVICE_SNAME); //静态分配
         if (stat < 0) {
-            printk("register_chs_dev_region error!\n");
+            printk("register_chrdev_region error!\n");
             return stat;
         }
-        printk("register_chs_dev_region ok!\n");
+        printk("register_chrdev_region ok!\n");
     } else   //没有传入主设备号用动态的方法
     {
         stat = alloc_chrdev_region(&devNo, DEVICE_MINOR_NUMBER, DEVICE_NUMBER, DEVICE_DNAME); //动态分配
         if (stat < 0) {
-            printk("alloc_chs_dev_region error!\n");
+            printk("alloc_chrdev_region error!\n");
             return stat;
         }
-        printk("alloc_chs_dev_region ok!\n");
+        printk("alloc_chrdev_region ok!\n");
         majNo = MAJOR(devNo); //从dev_t中分离出主设备号
         minNo = MINOR(devNo); //从dev_t中分离出次设备号
-        printk("devNo = (%d", majNo);
-        printk(", %d)\n", minNo);
+        printk("devNo = (%d, %d)\n", majNo, minNo);
     }
 
     cdev_init(&cdev, &chs_dev_ops); //初始化cdev
@@ -177,7 +176,7 @@ static void __exit device_exit(void)
     unregister_chrdev_region(devNo, DEVICE_NUMBER); //申请几个注销几个
     device_destroy(class, devNo); //注销设备
     class_destroy(class); //注销类
-    printk("unregister_chs_dev_region ok!\n");
+    printk("unregister_chrdev_region ok!\n");
 }
 
 module_init(device_init);

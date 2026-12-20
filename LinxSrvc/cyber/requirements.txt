@@ -15,8 +15,11 @@ llama-cpp-python
 safetensors
 Pillow>=9.0.0
 
-# 聊天记录导入的 OCR 引擎无需 Python 包，满足其一即可：
-#   macOS 自带 Vision: xcode-select --install（推荐，中文效果好，仅 macOS）
+# 聊天记录导入的 OCR 引擎（--ocr-engine 选择，auto 优先 PaddleOCR）：
+#   PaddleOCR（中文效果最好，跨平台）：pip install paddleocr paddlepaddle
+#     首次运行自动下载 PP-OCRv5 mobile 中文模型到 ~/.paddlex；线程数默认
+#     min(4, CPU 核心数)，可用 CYBER_PADDLE_THREADS 覆盖（超过核心数会 BLAS 段错误）
+#   macOS 自带 Vision: xcode-select --install（仅 macOS）
 #   tesseract: macOS `brew install tesseract tesseract-lang`
 #              Linux `apt install tesseract-ocr tesseract-ocr-chi-sim`
 #              Arch  `pacman -S tesseract tesseract-data-chi_sim`

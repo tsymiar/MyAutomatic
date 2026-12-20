@@ -24,57 +24,46 @@ null:
 	@echo "\033[7;41m$(shell uname -a)\033[0m"
 chigpio:
 	@mkdir -p "$(GEN)" || true
-	@$(CC) $(CFLAGS) -DGPIO test.c -o "$(GEN)/chigpio" || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(CC) $(CFLAGS) -DGPIO test.c -o "$(GEN)/chigpio" && $(call Built,$@) || $(call BuildWarning,$@)
 mes909:
 	@mkdir -p "$(GEN)" || true
-	@$(CC) $(CFLAGS) -std=gnu99 -DME9S test.c -o "$(GEN)/mes909" || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(CC) $(CFLAGS) -std=gnu99 -DME9S test.c -o "$(GEN)/mes909" && $(call Built,$@) || $(call BuildWarning,$@)
 dirty:
 	@mkdir -p "$(GEN)" || true
-	@$(CC) -g -pthread dirtyc0w.c -o "$(GEN)/dirtyhack" -Wno-int-conversion -Wno-pointer-to-int-cast || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(CC) -g -pthread dirtyc0w.c -o "$(GEN)/dirtyhack" -Wno-int-conversion -Wno-pointer-to-int-cast && $(call Built,$@) || $(call BuildWarning,$@)
 chsdev:
 	@if [ -d "$(BUILD)" ]; then \
-		$(MAKE) -C chsdev KNLDIR=$(BUILD) || $(call BuildWarning,$@); \
+		$(MAKE) -C chsdev KNLDIR=$(BUILD) && $(call Built,$@) || $(call BuildWarning,$@); \
 	else \
 		echo "$(BUILD) doesn't exist!"; \
 	fi
-	$(call Built,$@)
 virtex:
 	@if [ -d "$(BUILD)" ]; then \
-		$(MAKE) -C virtex KNLDIR=$(BUILD) || $(call BuildWarning,$@); \
+		$(MAKE) -C virtex KNLDIR=$(BUILD) && $(call Built,$@) || $(call BuildWarning,$@); \
 	else \
 		echo "$(BUILD) doesn't exist!"; \
 	fi
-	$(call Built,$@)
 RDMA:
-	@$(MAKE) -C rdma env || $(call BuildWarning,$@)
-	@$(MAKE) -C rdma all -j4 || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(MAKE) -C rdma env || echo "\033[1;33mWarning\033[0m: RDMA env fail!"
+	@$(MAKE) -C rdma all -j4 && $(call Built,$@) || $(call BuildWarning,$@)
 chstest:
 	@mkdir -p "$(GEN)" || true
-	@$(CC) $(CFLAGS) -DDRIVER test.c -o "$(GEN)/chstest" || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(CC) $(CFLAGS) -DDRIVER test.c -o "$(GEN)/chstest" && $(call Built,$@) || $(call BuildWarning,$@)
 phm2f:
 	@if [ -d "$(BUILD)" ]; then \
-		$(MAKE) -C phm2f KNLDIR=$(BUILD) || $(call BuildWarning,$@); \
+		$(MAKE) -C phm2f KNLDIR=$(BUILD) && $(call Built,$@) || $(call BuildWarning,$@); \
 	else \
 		echo "$(BUILD) doesn't exist!"; \
 	fi
-	$(call Built,$@)
 image:
 	@mkdir -p "$(GEN)" || true
-	@$(CC) $(CFLAGS) -DSNAP test.c linuxsnap.c -o "$(GEN)/imgfilesnap.exe" || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(CC) $(CFLAGS) -DSNAP test.c linuxsnap.c -o "$(GEN)/imgfilesnap.exe" && $(call Built,$@) || $(call BuildWarning,$@)
 video:
 	@mkdir -p "$(GEN)" || true
-	@$(CC) $(CFLAGS) -DVIDEO test.c routine.c -lm -o "$(GEN)/VideoCapture" || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(CC) $(CFLAGS) -DVIDEO test.c routine.c -lm -o "$(GEN)/VideoCapture" && $(call Built,$@) || $(call BuildWarning,$@)
 pipefifo:
 	@mkdir -p "$(GEN)" || true
-	@$(CC) $(CFLAGS) -DPIPE_FIFO test.c -o "$(GEN)/pipefifo" || $(call BuildWarning,$@)
-	$(call Built,$@)
+	@$(CC) $(CFLAGS) -DPIPE_FIFO test.c -o "$(GEN)/pipefifo" && $(call Built,$@) || $(call BuildWarning,$@)
 all:
 	@$(MAKE) null || true
 	@echo "\033[4;3mMaking chip's gpio\033[0m"

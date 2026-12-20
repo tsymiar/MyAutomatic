@@ -4,6 +4,7 @@
 #include <iostream>
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <unistd.h>
 #include <netdb.h>
 #include <net/if.h>
@@ -26,9 +27,10 @@
 extern "C" {
 #endif
 
-    struct ethtool_value {
-        __uint32_t cmd;
-        __uint32_t data;
+    // 私有结构
+    struct sys_ethtool_value {
+        uint32_t cmd;
+        uint32_t data;
     };
 
 struct st_sys {

@@ -135,7 +135,11 @@ static int read_frame(Callback callback, void* flag)
             }
         }
         /* 只按实际读取长度回调, 二进制帧不补 NUL */
-        if (rd <= 0 || (size_t)rd > data_buff[0].length) {
+        if (rd <= 0) {
+            fprintf(stderr, "read returned %zd\n", rd);
+            break;
+        }
+        if ((size_t)rd > data_buff[0].length) {
             fprintf(stderr, "read out of range: %zd > %zu\n", rd, data_buff[0].length);
             break;
         }
@@ -465,9 +469,10 @@ static void init_userp(unsigned int buffer_size)
             fatal_exit();
         }
         data_buff[n_buffers].length = buffer_size;
-        if (posix_memalign(&data_buff[n_buffers].start,
-            page_size, buffer_size) != 0) {
-            fprintf(stderr, "posix_memalign: %s\n", strerror(errno));
+        int align_err = posix_memalign(&data_buff[n_buffers].start,
+            page_size, buffer_size);
+        if (align_err != 0) {
+            fprintf(stderr, "posix_memalign: %s\n", strerror(align_err));
             fatal_exit();
         }
     }
@@ -691,7 +696,7 @@ void socket_routine(const char* ip, int port)
 
     while (connect(sock, (struct sockaddr*)&srvaddr, sizeof(srvaddr)) == (-1)) {
         if (times >= maxTimes) {
-            fprintf(stderr, "Retrying to connect finish (times=%llu, %s).",
+            fprintf(stderr, "connect retry failed after %llu times: %s\n",
                 (unsigned long long)times,
                 (errno != 0 ? strerror(errno) : "No error"));
             close(sock);
@@ -732,7 +737,7 @@ static void usage(FILE* fp, int argc, char** argv)
     (void)argc;
     fprintf(fp, "Usage: %s [options]\n"
         "Options:\n"
-        "-d | --device name   Video device name [/dev/video]\n"
+        "-d | --device name   Video device name [/dev/video0]\n"
         "-f | --file          Save video file to local [filename]\n"
         "-h | --help          Print this message\n"
         "-m | --mmap          Use memory mapped buffers\n"

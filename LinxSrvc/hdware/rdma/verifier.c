@@ -1,207 +1,251 @@
-/* cspell:ignore rdma rdma_cma infiniband ibverbs rkey lkey dereg qp cq conn_id ec */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdint.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+#include <pthread.h>
 #include <rdma/rdma_cma.h>
 #include <infiniband/verbs.h>
+#include <arpa/inet.h>
 
-#define DEFAULT_SERVER_IP "127.0.0.1"  // default server IP; change if needed
-#define DEFAULT_PORT "12345"
-#define DEFAULT_BUFFER_SIZE 1024
-#define RESOLVE_TIMEOUT_MS 2000
+#define RDMA_SERVER_PORT "12345"
+#define SERVER_BUFFER_SIZE 1024
+#define SERVER_QUEUE_DEPTH 5
 
-/* Private data from the server: address and key of its buffer. */
+/* Private data shared with the client for RDMA writes. */
 struct remote_mem {
     uint64_t addr;
     uint32_t rkey;
 };
 
 struct context {
-    struct ibv_mr* local_mr;
-    char* local_buffer;
+    struct ibv_mr* mr;
+    char* buff;
     struct rdma_cm_id* id;
-    int written;
+    struct context* next; // For managing multiple connections
 };
 
-static int parse_port(const char* text, uint16_t* port)
+static volatile int keep_running = 1;
+static struct context* ctx_list = NULL; // Head of the connection context list
+static pthread_mutex_t ctx_list_lock = PTHREAD_MUTEX_INITIALIZER; // Mutex for thread safety
+
+void int_handler(int dummy)
 {
-    char* end = NULL;
-    long value = strtol(text, &end, 10);
-    if (*end != '\0' || value < 1 || value > 65535)
-        return -1;
-    *port = (uint16_t)value;
-    return 0;
+    (void)dummy;
+    keep_running = 0;
 }
 
-static int prepare_connection(struct context* ctx, const char* ip, const char* port)
+// Macros to check the return value for pointer or integer functions
+#define CHECK_INT(fn, msg) do { \
+    if ((fn) != 0) { \
+        fprintf(stderr, "Error: %s (%s:%d) - %s\n", msg, __FILE__, __LINE__, strerror(errno)); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+#define CHECK_PTR(ptr, msg) do { \
+    if (!(ptr)) { \
+        fprintf(stderr, "Error: %s (%s:%d)\n", msg, __FILE__, __LINE__); \
+        perror("Details"); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+/* Custom implementation of rdma_reg_msgs using ibv_reg_mr. */
+struct ibv_mr* rdma_reg_msgs(struct rdma_cm_id* id, void* buf, size_t length)
 {
-    struct sockaddr_in addr;
-    uint16_t port_num;
-    struct rdma_conn_param param = { 0 };
-
-    if (parse_port(port, &port_num)) {
-        fprintf(stderr, "Invalid port: %s\n", port);
-        return -1;
-    }
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port_num);
-    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
-        fprintf(stderr, "Invalid server address: %s\n", ip);
-        return -1;
-    }
-
-    /* The CM requires address and route resolution before connect. */
-    if (rdma_resolve_addr(ctx->id, NULL, (struct sockaddr*)&addr, RESOLVE_TIMEOUT_MS)) {
-        perror("rdma_resolve_addr");
-        return -1;
-    }
-    if (rdma_resolve_route(ctx->id, RESOLVE_TIMEOUT_MS)) {
-        perror("rdma_resolve_route");
-        return -1;
-    }
-
-    ctx->local_buffer = malloc(DEFAULT_BUFFER_SIZE);
-    if (!ctx->local_buffer) {
-        perror("malloc");
-        return -1;
-    }
-    memset(ctx->local_buffer, 'A', DEFAULT_BUFFER_SIZE);
-    ctx->local_mr = ibv_reg_mr(ctx->id->pd, ctx->local_buffer, DEFAULT_BUFFER_SIZE,
-        IBV_ACCESS_LOCAL_WRITE);
-    if (!ctx->local_mr) {
-        fprintf(stderr, "Local memory registration failed\n");
-        return -1;
-    }
-    if (rdma_connect(ctx->id, &param)) {
-        perror("rdma_connect");
-        return -1;
-    }
-    return 0;
+    return ibv_reg_mr(id->pd, buf, length,
+        IBV_ACCESS_LOCAL_WRITE |
+        IBV_ACCESS_REMOTE_WRITE |
+        IBV_ACCESS_REMOTE_READ);
 }
 
-static int post_rdma_write(struct context* ctx, const struct remote_mem* remote)
+// Helper function to free resources
+static void cleanup_context(struct context* ctx)
 {
-    struct ibv_sge sge = {
-        .addr = (uintptr_t)ctx->local_buffer,
-        .length = DEFAULT_BUFFER_SIZE,
-        .lkey = ctx->local_mr->lkey,
-    };
-    struct ibv_send_wr wr = {
-        .wr_id = 1,
-        .sg_list = &sge,
-        .num_sge = 1,
-        .opcode = IBV_WR_RDMA_WRITE,
-        .send_flags = IBV_SEND_SIGNALED,
-        .wr.rdma = {
-            .remote_addr = remote->addr,
-            .rkey = remote->rkey,
-        },
-    };
-    struct ibv_send_wr* bad_wr = NULL;
-    struct ibv_wc wc;
-    int polled;
+    if (!ctx)
+        return;
+    if (ctx->id)
+        rdma_destroy_id(ctx->id);
+    if (ctx->mr)
+        ibv_dereg_mr(ctx->mr);
+    free(ctx->buff);
+    free(ctx);
+}
 
-    if (ibv_post_send(ctx->id->qp, &wr, &bad_wr)) {
-        fprintf(stderr, "ibv_post_send failed\n");
-        return -1;
-    }
-    do {
-        polled = ibv_poll_cq(ctx->id->send_cq, 1, &wc);
-        if (polled < 0) {
-            fprintf(stderr, "ibv_poll_cq failed\n");
-            return -1;
+static void verify_buffer(const struct context* ctx)
+{
+    int i;
+    for (i = 0; i < SERVER_BUFFER_SIZE; i++) {
+        if (ctx->buff[i] != 'A') {
+            printf("RDMA write verification failed at byte %d\n", i);
+            return;
         }
-    } while (polled == 0);
-    if (wc.status != IBV_WC_SUCCESS) {
-        fprintf(stderr, "RDMA write failed: %s\n", ibv_wc_status_str(wc.status));
-        return -1;
     }
-    printf("Data written successfully!\n");
-    return 0;
+    printf("RDMA write verified: %d bytes received\n", SERVER_BUFFER_SIZE);
 }
 
-static int run_events(struct rdma_event_channel* ec, struct context* ctx)
+static void add_context(struct context* ctx)
 {
-    int done = 0;
-    int result = 0;
+    pthread_mutex_lock(&ctx_list_lock);
+    ctx->next = ctx_list;
+    ctx_list = ctx;
+    pthread_mutex_unlock(&ctx_list_lock);
+}
 
-    while (!done) {
+static void remove_context(struct context* ctx)
+{
+    pthread_mutex_lock(&ctx_list_lock);
+    struct context** current = &ctx_list;
+    while (*current) {
+        if (*current == ctx) {
+            *current = ctx->next;
+            break;
+        }
+        current = &(*current)->next;
+    }
+    pthread_mutex_unlock(&ctx_list_lock);
+}
+
+static void handle_cm_event(struct rdma_event_channel* ec)
+{
+    while (keep_running) {
         struct rdma_cm_event* event = NULL;
+        struct context* ctx = NULL;
+        struct context* to_cleanup = NULL;
+
         if (rdma_get_cm_event(ec, &event)) {
-            perror("rdma_get_cm_event");
-            return -1;
+            fprintf(stderr, "fails to get CM event, exiting event loop\n");
+            break;
         }
+
         switch (event->event) {
-        case RDMA_CM_EVENT_ESTABLISHED: {
+        case RDMA_CM_EVENT_CONNECT_REQUEST: {
             struct remote_mem remote;
-            if (event->param.conn.private_data_len < sizeof(remote)) {
-                fprintf(stderr, "Server sent incomplete memory info\n");
-                result = -1;
-            } else {
-                memcpy(&remote, event->param.conn.private_data, sizeof(remote));
-                if (post_rdma_write(ctx, &remote) == 0)
-                    ctx->written = 1;
-                else
-                    result = -1;
+            struct rdma_conn_param param;
+            printf("Client connection request\n");
+            ctx = malloc(sizeof(struct context));
+            CHECK_PTR(ctx, "fails to allocate context");
+            memset(ctx, 0, sizeof(*ctx));
+            ctx->id = event->id;
+            ctx->id->context = ctx;
+
+            ctx->buff = malloc(SERVER_BUFFER_SIZE);
+            CHECK_PTR(ctx->buff, "fails to allocate buffer");
+            memset(ctx->buff, 0, SERVER_BUFFER_SIZE);
+
+            ctx->mr = rdma_reg_msgs(ctx->id, ctx->buff, SERVER_BUFFER_SIZE);
+            if (!ctx->mr) {
+                fprintf(stderr, "Memory registration fails\n");
+                to_cleanup = ctx;
+                break;
             }
-            rdma_disconnect(ctx->id);
+
+            remote.addr = (uint64_t)(uintptr_t)ctx->buff;
+            remote.rkey = ctx->mr->rkey;
+            memset(&param, 0, sizeof(param));
+            param.responder_resources = 1;
+            param.private_data = &remote;
+            param.private_data_len = sizeof(remote);
+            if (rdma_accept(ctx->id, &param)) {
+                fprintf(stderr, "Failed to accept connection\n");
+                to_cleanup = ctx;
+                break;
+            }
+            add_context(ctx);
             break;
         }
-        case RDMA_CM_EVENT_DISCONNECTED:
-            done = 1;
+        case RDMA_CM_EVENT_ESTABLISHED:
+            printf("Connection established, waiting for client writes\n");
             break;
-        case RDMA_CM_EVENT_ADDR_ERROR:
-        case RDMA_CM_EVENT_ROUTE_ERROR:
-        case RDMA_CM_EVENT_CONNECT_ERROR:
-        case RDMA_CM_EVENT_UNREACHABLE:
-        case RDMA_CM_EVENT_REJECTED:
-            fprintf(stderr, "Connection failed: %s\n", rdma_event_str(event->event));
-            result = -1;
-            done = 1;
+        case RDMA_CM_EVENT_DISCONNECTED:
+            printf("Connection disconnected\n");
+            ctx = event->id->context;
+            if (ctx) {
+                verify_buffer(ctx);
+                remove_context(ctx);
+                to_cleanup = ctx;
+            }
             break;
         default:
+            fprintf(stderr, "Unhandled event: %s\n", rdma_event_str(event->event));
             break;
         }
         rdma_ack_cm_event(event);
+        cleanup_context(to_cleanup);
     }
-    return result;
+}
+
+static int parse_number(const char* text, int min, int max, int* value)
+{
+    char* end = NULL;
+    long parsed = strtol(text, &end, 10);
+    if (*end != '\0' || parsed < min || parsed > max)
+        return -1;
+    *value = (int)parsed;
+    return 0;
 }
 
 int main(int argc, char* argv[])
 {
-    const char* ip = (argc > 1) ? argv[1] : DEFAULT_SERVER_IP;
-    const char* port = (argc > 2) ? argv[2] : DEFAULT_PORT;
+    const char* port = (argc > 1) ? argv[1] : RDMA_SERVER_PORT;
+    int queue_depth = SERVER_QUEUE_DEPTH;
+    int port_val = 0;
     struct rdma_event_channel* ec = NULL;
-    struct context ctx = { 0 };
-    int status = EXIT_FAILURE;
+    struct rdma_cm_id* listen_id = NULL;
+    struct sockaddr_in addr;
 
+    if (parse_number(port, 1, 65535, &port_val)) {
+        fprintf(stderr, "Invalid port: %s\n", port);
+        return EXIT_FAILURE;
+    }
+    if (argc > 2 && parse_number(argv[2], 1, 128, &queue_depth)) {
+        fprintf(stderr, "Invalid queue depth: %s\n", argv[2]);
+        return EXIT_FAILURE;
+    }
+
+    // Install signal handler for interrupts
+    signal(SIGINT, int_handler);
+
+    // Enumerate RDMA devices
+    struct ibv_device** dev_list = ibv_get_device_list(NULL);
+    CHECK_PTR(dev_list, "fails to get RDMA device list");
+
+    printf("Available RDMA devices:\n");
+    for (struct ibv_device** dev = dev_list; *dev != NULL; ++dev) {
+        printf("  - %s\n", ibv_get_device_name(*dev));
+    }
+    // Free the device list after use
+    ibv_free_device_list(dev_list);
+
+    // Create event channel
     ec = rdma_create_event_channel();
-    if (!ec) {
-        perror("rdma_create_event_channel");
-        goto out;
-    }
-    if (rdma_create_id(ec, &ctx.id, NULL, RDMA_PS_TCP)) {
-        perror("rdma_create_id");
-        goto out;
-    }
-    if (prepare_connection(&ctx, ip, port))
-        goto out;
-    if (run_events(ec, &ctx))
-        goto out;
-    status = EXIT_SUCCESS;
+    CHECK_PTR(ec, "fails to create event channel");
+    CHECK_INT(rdma_create_id(ec, &listen_id, NULL, RDMA_PS_TCP), "fails to create ID");
 
-out:
-    if (ctx.local_mr)
-        ibv_dereg_mr(ctx.local_mr);
-    free(ctx.local_buffer);
-    if (ctx.id)
-        rdma_destroy_id(ctx.id);
-    if (ec)
-        rdma_destroy_event_channel(ec);
-    return status;
+    // Bind address
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((uint16_t)port_val);
+    CHECK_INT(rdma_bind_addr(listen_id, (struct sockaddr*)&addr), "fails to bind address");
+    CHECK_INT(rdma_listen(listen_id, queue_depth), "fails to listen");
+
+    printf("Server listening on port %d with queue depth %d...\n", port_val, queue_depth);
+
+    // Enter event loop
+    handle_cm_event(ec);
+
+    // Clean up before exiting
+    while (ctx_list) {
+        struct context* ctx = ctx_list;
+        ctx_list = ctx_list->next;
+        cleanup_context(ctx);
+    }
+    rdma_destroy_id(listen_id);
+    rdma_destroy_event_channel(ec);
+
+    printf("Server terminated.\n");
+    return 0;
 }

@@ -154,7 +154,7 @@ static inline int set_gpio_by_direction(unsigned int gpio, int value, int direct
 {
     fprintf(stdout, "setting GPIO %u value to %s as %s pin.\n", gpio, value == LOW ? "LOW" : "HIGH", direct == 0 ? "in" : "out");
     if (set_gpio_direct(gpio, direct) != 0) {
-        perror("write GPIO fail");
+        fprintf(stderr, "set GPIO %u direction fail\n", gpio);
         return -1;
     }
     return set_gpio_value(gpio, value);
@@ -165,7 +165,7 @@ static inline void gpio_hint(int val)
     if (val >= 0) {
         printf("GPIO status [%d]\n", val);
     } else {
-        fprintf(stdout, "Usage:\n./gpio [id] [value/(un)export] [direct]."
+        fprintf(stdout, "Usage:\n./chigpio [id] [value/(un)export] [direct]."
             "\n++ put 1 parameter to get, 2 to export, 3 to set."
             "\n-- id: \tset/get/export GPIO pin index"
             "\n-- value: \tvalue set to the pin, LOW=0/HIGH=1"

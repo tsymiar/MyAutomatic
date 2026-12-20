@@ -205,7 +205,7 @@ static ssize_t virtex_dev_read(struct file* flip, char* buf, size_t len, loff_t*
             return -EFAULT;
     }
 #endif
-    printk("virtex_dev_read [%08x, %lu, %d, queued=%d].\n", flip->f_flags, len, notify, queued);
+    printk("virtex_dev_read [%08x, %zu, %u, queued=%d].\n", flip->f_flags, len, notify, queued);
     return sizeof(ST_UsrMsg);
 }
 
@@ -227,7 +227,7 @@ static ssize_t virtex_dev_write(struct file* flip, const char* buf, size_t len, 
     snapshot = g_msg_user;
     mutex_unlock(&g_state_lock);
 
-    printk("virtex_dev_write [val=%d,bus=0x%llx,phy=0x%llx,size=%llu].\n",
+    printk("virtex_dev_write [val=%u,bus=0x%llx,phy=0x%llx,size=%llu].\n",
         snapshot.msg.tex.val, snapshot.msg.bar.busAddr, snapshot.msg.bar.phyAddr, snapshot.msg.bar.winSize);
     {
         unsigned long flags;
@@ -354,10 +354,10 @@ static long virtex_dev_ioctl(struct file* flip, unsigned int cmd, unsigned long 
             value = 0x12345;
             if (copy_to_user((void __user*)arg, &value, sizeof(uint32_t)))
                 ret = -EFAULT;
-            printk("virtex_dev_ioctl:%d 0x%08x, 0x00001000, version=%08lx\n", __LINE__, cmd, arg);
+            printk("virtex_dev_ioctl:%d 0x%08x, offset=0x%x, version=%08lx\n", __LINE__, cmd, virt.offset, value);
             break;
         case 0x100: // dma ok
-            printk("virtex_dev_ioctl:%d 0x%08x, 0x00000100, fifo pop\n", __LINE__, cmd);
+            printk("virtex_dev_ioctl:%d 0x%08x, offset=0x%x, dma ok\n", __LINE__, cmd, virt.offset);
             break;
         case 0x118: // interrupt size;
             if (g_msg_user.isize > U32_MAX) {
@@ -367,19 +367,20 @@ static long virtex_dev_ioctl(struct file* flip, unsigned int cmd, unsigned long 
                 if (copy_to_user((void __user*)arg, &virt, sizeof(Virtex)))
                     ret = -EFAULT;
             }
-            printk("virtex_dev_ioctl:%d 0x%08x, offset=0x%x, size=0x%x\n", __LINE__, cmd, virt.offset, virt.val);
+            printk("virtex_dev_ioctl:%d 0x%08x, offset=0x%x, size=0x%llx, err=%d\n",
+                __LINE__, cmd, virt.offset, (unsigned long long)g_msg_user.isize, ret);
             break;
         case 0x104: // status
             value = 0x1;
             if (copy_to_user((void __user*)arg, &value, sizeof(uint32_t)))
                 ret = -EFAULT;
-            printk("virtex_dev_ioctl:%d 0x%08x, 0x00000104, status=%08lx\n", __LINE__, cmd, arg);
+            printk("virtex_dev_ioctl:%d 0x%08x, offset=0x%x, status=%08lx\n", __LINE__, cmd, virt.offset, value);
             break;
         case 0x10c: // debug
             value = 0xff;
             if (copy_to_user((void __user*)arg, &value, sizeof(uint32_t)))
                 ret = -EFAULT;
-            printk("virtex_dev_ioctl:%d 0x%08x, 0x0000010c, debug=%08lx\n", __LINE__, cmd, arg);
+            printk("virtex_dev_ioctl:%d 0x%08x, offset=0x%x, debug=%08lx\n", __LINE__, cmd, virt.offset, value);
             break;
         default:
             printk("virtex_dev_ioctl:%d 0x%08x, 0x%08x, not deal\n", __LINE__, cmd, virt.offset);
@@ -438,18 +439,18 @@ static int __init device_init(void)
         g_devNo = MKDEV(g_majId, g_minid);                                   //主次设备号合成一个dev_t类型
         stat = register_chrdev_region(g_devNo, DEVICE_NUMBER, DEVICE_SNAME); //静态分配
         if (stat < 0) {
-            printk("register_virtex_dev_region error!\n");
+            printk("register_chrdev_region error!\n");
             goto err_tasklet;
         }
-        printk("register_virtex_dev_region ok!\n");
+        printk("register_chrdev_region ok!\n");
     } else //没有传入主设备号用动态的方法
     {
         stat = alloc_chrdev_region(&g_devNo, DEVICE_MINOR_NUMBER, DEVICE_NUMBER, DEVICE_DNAME); //动态分配
         if (stat < 0) {
-            printk("alloc_virtex_dev_region error!\n");
+            printk("alloc_chrdev_region error!\n");
             goto err_tasklet;
         }
-        printk("alloc_virtex_dev_region ok!\n");
+        printk("alloc_chrdev_region ok!\n");
         g_majId = MAJOR(g_devNo); //从dev_t中分离出主设备号
         g_minid = MINOR(g_devNo); //从dev_t中分离出次设备号
         printk("majno = %d, minno = %d\n", g_majId, g_minid);

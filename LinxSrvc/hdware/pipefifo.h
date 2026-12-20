@@ -157,8 +157,12 @@ static inline struct PipeFifo read_fifo(long long flag)
 
     if (flag == -1)
         return fifo;
-    if (lstat(FIFO_FILE, &status) < 0 || !S_ISFIFO(status.st_mode)) {
-        perror("stat fifo fail");
+    if (lstat(FIFO_FILE, &status) < 0) {
+        perror("lstat fifo fail");
+        return fifo;
+    }
+    if (!S_ISFIFO(status.st_mode)) {
+        fprintf(stderr, "'%s' is not a fifo.\n", FIFO_FILE);
         return fifo;
     }
     fio = open(FIFO_FILE, O_RDWR | O_NOFOLLOW);
@@ -234,7 +238,7 @@ static inline int pipe_fifo_test(long long flag, int value)
     } else {
         if (flag == 1) {
             pp0ff = read_fifo(FIFO_MSG_FLAG);
-            res = (int)pp0ff.flag;
+            res = (pp0ff.flag == FIFO_MSG_FLAG) ? 0 : -1;
             printf("FIFO reads: { %d, %lld, %p }, stat = %d.\n",
                 pp0ff.value, pp0ff.flag, pp0ff.reserve, res);
         } else if (flag == 2) {

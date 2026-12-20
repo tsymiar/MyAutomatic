@@ -48,7 +48,7 @@ static inline int mem_usb_check()
 {
     FILE* fusb = fopen("/sys/kernel/debug/usb/devices", "r");
     if (fusb == NULL) {
-        perror("WARN: fail to read usb list file");
+        perror("WARN: open usb devices file fail");
         return ME909S_ERROR;
     }
     size_t maxlinesize = 256;
@@ -122,15 +122,15 @@ static inline int meat_main(void)
     int check = mem_usb_check();
 
     if (check == ME909S_ERROR) {
-        printf("Fail to check me909s model!\n");
+        printf("Fail to check me909s device!\n");
         return -1;
     }
     if (check == ME909S_NOT_FOUND)
-        printf("WARN: me909s model not found, continuing anyway.\n");
+        printf("WARN: me909s device Not found, continuing anyway.\n");
 
     me_fd = open(PortName, O_RDWR | O_NOCTTY);
     if (me_fd == -1) {
-        perror("Can't open usb file ttyUSB0");
+        fprintf(stderr, "Can't open %s: %s\n", PortName, strerror(errno));
         return -1;
     } else {
         fcntl(me_fd, F_SETFL, 0);
@@ -180,7 +180,7 @@ static inline int meat_main(void)
                 struct timespec nap = { 0, ME909S_WAIT_MS * 1000 };
                 nanosleep(&nap, NULL);
             } else if (tries > 1000) {
-                printf("Cause too many timeout, checking process exit!\n");
+                printf("Cause too many timeout, listing AT commands and exiting loop.\n");
                 for (curr = 0; curr < 11; curr++) {
                     printf("\t%s\n", ME909Arguments[curr]);
                 }
@@ -209,7 +209,7 @@ static inline int meat_main(void)
             cmds++;
         }
         if (strstr(rply, "CONNECT")) {
-            printf("--> Don't know what to do! Starting pppd and hoping for the best.\n");
+            printf("--> CONNECT received; start_pppd does nothing in this stub.\n");
             start_pppd();
             break;
         }
@@ -223,8 +223,8 @@ static inline int meat_main(void)
             me909s_send_command(me_fd, ME909Arguments[cmds], buff, sizeof(buff));
         } else {
             printf("New serial command('q' to quit): ");
-            if (scanf("%64s", rply) == -1) {
-                printf("Bytes beyond limit(1~64)!\n");
+            if (scanf("%64s", rply) != 1) {
+                printf("Read serial command(limit 1~64) fail, exiting.\n");
                 break;
             }
             if (memcmp("q", rply, 2) == 0)
