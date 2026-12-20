@@ -54,7 +54,7 @@ macOS 局域网传输应用 —— FTF 文件互传 + KCP 局域网聊天，底�
 | 命令 | 含义 |
 |----|------|
 | 1 | 请求传输 |
-| 2 | 响应：`event=1` 接受（`fileSize` 可为 0 的空文件）；`event=0` 且 `fileSize=0` 拒绝 |
+| 2 | 响应：push 回显 `CMD_RESPONSE` 即接受；pull 以 `event=1`（`RESP_ACCEPT`）标记接受，`event!=1 && fileSize==0` 为拒绝 |
 | 3 | 数据分片 |
 | 4 | 完成 |
 | 5 | 取消 |
@@ -79,21 +79,23 @@ Android 端 JNI 需用同一格式，改动须同步两端。
 
 - 发现：每 1s 向发现端点广播信标（起点连发 3 条抗丢），
   `WAN|selfId|device|chatPort`；收到陌生对端后单播回 `WRP|...`。
-  45s 没再收到即剔除；端点默认 `239.255.88.2` 组播（信标始终同时发
-  `255.255.255.255` 广播与 /24 广播兜底），可填组播/单播地址。
+  45s 没再收到即剔除；端点默认 `239.255.88.2` 组播（信标每次发全局广播，
+  能解析本机 IP 时另发 /24 广播，并单播已知对端），可填组播/单播地址。
 - 消息：KCP（vendored [skywind3000/kcp](https://github.com/skywind3000/kcp)）
   提供 ARQ 可靠性，单 socket 服务所有对端，每「地址+conv」一个会话。
   整条 ≤32 KB：`WMS|type|id|device|ip|port|selfId|body`
-  （type `C`=聊天需 ACK，`A`=ACK 本身不再被确认）；更大走分片
-  `WFR|type|id|seq|total|device|ip|port|selfId|chunk`（≤64 片，30s 组装超时）。
-- 可靠性：等 ACK 3s（图片 15s），失败后隔 1.5s 重发，最多 3 次；
-  `ip:id` 去重防重发后重复显示。失败的气泡可在原地重试或放弃。
+  （type `C`=文本、`I`=图片、`V`=语音，均需 ACK；`A`=ACK 本身不再被确认）；
+  更大走分片 `WFR|type|id|seq|total|device|ip|port|selfId|chunk`
+  （≤64 片，30s 组装超时）。
+- 可靠性：普通消息等 ACK 3s，图片与语音 15s，失败后隔 1.5s 重发，最多 3 次；
+  按 `selfId:id` 去重（无 selfId 时退化为 `ip:id`）。失败的气泡可在原地重试或放弃。
 - 图片：JPEG base64 ≤256 KB，Swift 侧用 ImageIO 按
   边长 1024/800/640/480 × 质量 0.8~0.5 网格逐级压缩，取首个落入上限的结果
   （HEIC/PNG 等一律转 JPEG，全部超限则发送失败）。
 - 事件（C 桥 → Swift，非线上格式）：Peer `PCL`/`PAD`/`PDL`（清空/加入/移除），
-  消息 `MLN`/`MST`/`MSI`/`MDV`/`MUD`/`MSF`/`MRT`/`MRI`
-  （监听就绪/发送文本/发送图片/送达/未达/收到文本/收到图片）。
+  消息 `MLN`/`MST`/`MSI`/`MSA`/`MDV`/`MUD`/`MSF`/`MRT`/`MRI`/`MRA`
+  （监听就绪/发送文本/发送图片/发送语音/送达/未确认/发送失败/收到文本/
+  收到图片/收到语音）。
   Android 端（Device2Device 的 `app/src/main/cpp/socket/LanMessenger`）实现同一套
   动词与常量，手机 ↔ Mac 可直接互聊；改线上格式须同步两端。
 
@@ -133,15 +135,19 @@ swift build -c release   # 只编译
 ./build_app.sh clean     # 清理 .build 与 .app
 ```
 
+App 图标在 `Resources/AppIcon.icns`（源图 `Resources/AppIcon.png`），
+`build_app.sh app` 会把它拷进 bundle 并写入 `CFBundleIconFile`。
+
 也可以用 Xcode 打开 `Package.swift` → 选 `FileTransferMac` scheme → Run。
 注意裸二进制 / Xcode Run 不带 `.app` 的 `Info.plist`，本地网络权限声明
 （`NSLocalNetworkUsageDescription`）只在 `build_app.sh app` 生成的 bundle 里，
 因此访问 `192.168.x.x` 请优先用打包后的 `.app`。
 
 > Linux 上**无法**编译 SwiftUI 目标（缺 SwiftUI / AppKit / Combine），但 C++ 引擎可完整编译链接：
-> `./build_app.sh test` 产出 `.build/test/transfer`（`serve` / `send` / `pull` / `del`
-> 子命令，`serve` 是默认值可省略），可直接与 Device2Device 手机端互传做对端测试。
-> CLI 不包含聊天子命令，KCP 聊天目前只在 macOS App 中使用。
+> `./build_app.sh test` 产出 `.build/test/transfer`（`serve` / `send` /
+> `pull` / `del` / `discover` 子命令，`serve` 是默认值可省略），可直接与
+> Device2Device 手机端互传做对端测试。
+> CLI 不包含聊天子命令，KCP 聊天应用在 macOS/Android App 中。
 
 ## 使用
 
@@ -149,7 +155,8 @@ swift build -c release   # 只编译
 
 1. 切换到 **Server** 标签页
 2. 确认本机 IP 和端口（默认 8800）
-3. 点击 **Start Listening**（默认同时开启 LAN 广播，对端可自动发现本机）
+3. 应用启动时已按默认端口自动监听；若先前点过 STOP，再点 **Start Listening**
+   （默认同时开启 LAN 广播，对端可自动发现本机）
 4. 对端设备连接到显示的 IP:Port 即可发送文件
 
 ### 发送文件
@@ -162,14 +169,16 @@ swift build -c release   # 只编译
 
 ### 取消与删除
 
-传输中的文件可点击 `Cancel` 中止，残留的半截文件会在对端自动删除；
-History 页右键未完成任务行 → `Delete` 单条删除（传输中的行须对端离线），整页清理用 `Clear`。
+传输中的文件可点击 `Cancel` 中止；GUI 下半截文件会保留在对端，需在 Client 页
+点删除按钮显式删除（CLI 的 `cancel_ms` 流程会自动请求删除）。History 页右键
+未完成任务行 → `Delete` 单条删除（传输中的行须对端离线），`Clear` 只清理已完成
+和非进行中的记录。
 
 ### 聊天
 
 1. 切换到 **Chat** 标签页，点击 **Start**（状态变为 Listening，头部显示 `udp/<端口>`）
 2. 左侧 Peers 列表出现对端后点击选中
-3. 输入框打字回车发送；或点输入框左侧 **麦克风** 按钮语音输入（见下）；或把图片拖到聊天区（自动压缩为 ≤256KB 的 JPEG）
+3. 输入框打字回车发送；或点输入框右侧内嵌的 **麦克风** 按钮语音输入（见下）；或把图片拖到聊天区（自动压缩为 ≤256KB 的 JPEG）
 4. 气泡状态：发送中 → 送达 / 失败；失败的可点击重试或放弃
 5. 在别的标签页收到消息时：默认自动跳到 Chat 页（可关，改为系统通知，
    通知正文可隐藏为 "sent a message"），点通知也会打开 Chat 页
@@ -177,7 +186,7 @@ History 页右键未完成任务行 → `Delete` 单条删除（传输中的行�
 
 ### 语音输入（Chat 页）
 
-输入框左侧的 **麦克风** 按钮提供语音转文字，基于 Apple Speech 框架（无第三方依赖）：
+输入框右侧内嵌的 **麦克风** 按钮提供语音转文字，基于 Apple Speech 框架（无第三方依赖）：
 1. 确保 Chat 已 **Start** 且已选中对端（麦克风按钮才会启用）
 2. 点麦克风开始，说话时实时文字填入输入框（显示红点 `Listening…`）
 3. 再点麦克风停止，文字保留供你确认/编辑，**不会自动发送**；确认后回车或点发送
