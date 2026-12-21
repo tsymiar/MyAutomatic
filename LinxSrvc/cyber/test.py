@@ -6,7 +6,7 @@ test.py - 测试脚本
 import os
 import sys
 import logging
-import subprocess
+import subprocess  # nosec B404
 from pathlib import Path
 
 # 获取 cyber 目录的绝对路径
@@ -244,7 +244,6 @@ def test_blob_format_detection():
 def test_import_chat():
     """测试 7: 聊天记录导入工具"""
     # 测试执行固定脚本路径
-    import subprocess  # nosec B404
     import tempfile
 
     print("测试 7: 聊天记录导入")
@@ -508,7 +507,6 @@ def test_full_pipeline():
     import importlib.util
     import json
     # 测试执行固定脚本路径
-    import subprocess  # nosec B404
     import tempfile
 
     print("测试 9: 全流程")

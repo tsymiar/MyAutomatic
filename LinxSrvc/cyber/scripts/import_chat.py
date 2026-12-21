@@ -28,7 +28,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 
 def _load_data_utils():
@@ -433,7 +433,7 @@ def parse_any(path: Path, forced_format: str, sort_time: bool, ocr_lang: str,
     return parse_file(path, forced_format, sort_time)
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="把聊天记录导出转换成项目需要的 raw / ShareGPT 格式",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -464,32 +464,31 @@ def main() -> int:
                         help="tesseract 语言包（默认 chi_sim+eng，PaddleOCR/Vision 下忽略）")
     parser.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                         help="跳过匹配的文件名，支持 * ? 通配，可多次指定（如 --exclude '①*'）")
-    args = parser.parse_args()
+    return parser
 
-    input_path = Path(args.input).expanduser()
-    if not input_path.exists():
-        print(f"✗ 输入不存在: {input_path}", file=sys.stderr)
-        return 1
-    files = collect_files(input_path, with_ocr=args.ocr, excludes=args.exclude)
-    if not files:
-        print(f"✗ 未找到可解析的文件: {input_path}", file=sys.stderr)
-        return 1
 
+def _resolve_ocr(args) -> Tuple[str, str]:
+    """按可用性回退 OCR 后端，返回实际使用的语言包与引擎"""
     ocr_lang = args.ocr_lang
     ocr_engine = args.ocr_engine
-    if args.ocr:
-        helper = _load_ocr_utils()
-        if ocr_engine == "paddle" and not helper.paddle_available():
-            print("⚠ 未安装 PaddleOCR，回退到 auto 选择可用后端", file=sys.stderr)
-            ocr_engine = "auto"
-        resolved = helper.resolve_engine(ocr_engine)
-        if resolved == "tesseract":
-            ocr_lang, warning = helper.pick_lang(args.ocr_lang)
-            if warning:
-                print(f"⚠ {warning}（实际使用: {ocr_lang}）", file=sys.stderr)
-        if ocr_engine != "auto" and resolved != ocr_engine:
-            print(f"⚠ {ocr_engine} 不可用，实际使用 {resolved}", file=sys.stderr)
+    if not args.ocr:
+        return ocr_lang, ocr_engine
+    helper = _load_ocr_utils()
+    if ocr_engine == "paddle" and not helper.paddle_available():
+        print("⚠ 未安装 PaddleOCR，回退到 auto 选择可用后端", file=sys.stderr)
+        ocr_engine = "auto"
+    resolved = helper.resolve_engine(ocr_engine)
+    if resolved == "tesseract":
+        ocr_lang, warning = helper.pick_lang(args.ocr_lang)
+        if warning:
+            print(f"⚠ {warning}（实际使用: {ocr_lang}）", file=sys.stderr)
+    if ocr_engine != "auto" and resolved != ocr_engine:
+        print(f"⚠ {ocr_engine} 不可用，实际使用 {resolved}", file=sys.stderr)
+    return ocr_lang, ocr_engine
 
+
+def _parse_sessions(files, args, ocr_lang: str, ocr_engine: str):
+    """逐文件解析并归一化会话，同时统计说话人出现次数"""
     me_names = [name.strip() for name in args.me.replace("，", ",").split(",") if name.strip()]
     sessions: List[List[Msg]] = []
     speakers: Dict[str, int] = {}
@@ -518,6 +517,23 @@ def main() -> int:
             continue
         sessions.append(session)
         print(f"  {path.name}: {len(msgs)} -> {len(session)} 条对话有效")
+    return sessions, speakers
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
+
+    input_path = Path(args.input).expanduser()
+    if not input_path.exists():
+        print(f"✗ 输入不存在: {input_path}", file=sys.stderr)
+        return 1
+    files = collect_files(input_path, with_ocr=args.ocr, excludes=args.exclude)
+    if not files:
+        print(f"✗ 未找到可解析的文件: {input_path}", file=sys.stderr)
+        return 1
+
+    ocr_lang, ocr_engine = _resolve_ocr(args)
+    sessions, speakers = _parse_sessions(files, args, ocr_lang, ocr_engine)
 
     if not sessions:
         print("✗ 没有任何有效消息，请检查 --format / --me 是否正确", file=sys.stderr)

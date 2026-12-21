@@ -10,7 +10,7 @@ if [ ! -x "$PY" ]; then
 fi
 
 CHAT_INPUT="${CHAT_INPUT:-chat/xjy}"
-ME_NAME="${ME_NAME:-sy}"
+ME_NAME="${ME_NAME:-sy,听}"  # 导入聊天记录时的昵称，默认 sy,听
 CONFIG="${CONFIG:-params/training_config.yaml}"
 
 # 训练后自动部署到 Ollama（仅当检测到 ollama 命令且 CYBER_OLLAMA 不为 0）
