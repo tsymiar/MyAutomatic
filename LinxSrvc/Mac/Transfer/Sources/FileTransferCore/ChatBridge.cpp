@@ -59,7 +59,7 @@ int ft_chat_send_text(const char* ip, uint16_t port, const char* text)
     if (ip == nullptr || text == nullptr) {
         return -1;
     }
-    return LanMessenger::instance().sendText(ip, port, text);
+    return LanMessenger::instance().sendChatText(ip, port, text);
 }
 
 int ft_chat_send_image(const char* ip, uint16_t port, const char* base64)

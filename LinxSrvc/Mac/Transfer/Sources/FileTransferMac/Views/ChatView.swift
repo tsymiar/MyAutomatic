@@ -160,7 +160,7 @@ struct ChatView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: TransferUI.spacingS) {
+            HStack(alignment: .bottom, spacing: TransferUI.spacingS) {
                 Button {
                     core.chooseChatImage()
                 } label: {
@@ -195,18 +195,20 @@ struct ChatView: View {
                       ? "Send voice message" : "Record a voice message (tap again to send)")
                 .disabled(!core.chatRunning || core.chatTargetIP.isEmpty)
 
-                // Compose field with the dictation mic docked inside its
-                // right edge (like a search field's clear button).
-                ZStack(alignment: .trailing) {
-                    MacTextField(text: $core.chatDraft,
-                                 placeholder: core.speechRecognizer.isRecording
-                                     ? "listening…" : "type a message…",
-                                 height: 32,
-                                 isDisabled: !core.chatRunning || core.chatTargetIP.isEmpty,
-                                 onSubmit: { core.sendChatMessage() })
+                // Compose field. The dictation mic sits inside the same bezel
+                // as the text, like a search field's clear button.
+                HStack(spacing: 0) {
+                    MacTextView(text: $core.chatDraft,
+                                placeholder: core.speechRecognizer.isRecording
+                                    ? "listening…" : "type a message… (Shift+Enter for newline)",
+                                isDisabled: !core.chatRunning || core.chatTargetIP.isEmpty,
+                                bordered: false,
+                                onSubmit: { core.sendChatMessage() })
+                        // Two visible lines; longer drafts scroll inside the field.
+                        .frame(height: 44)
 
                     // Voice dictation (Apple Speech). Tap to start/stop; the
-                    // transcript streams into the draft via onChange below.
+                    // transcript streams into the draft via the onChange above.
                     Button {
                         core.toggleVoiceInput()
                     } label: {
@@ -236,7 +238,8 @@ struct ChatView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .padding(.trailing, 5)
+                    .frame(width: 30, height: 44)
+                    .padding(.trailing, 4)
                     .help(core.speechRecognizer.isRecording
                           ? "Stop dictation" : "Dictate a message")
                     .disabled(!core.chatRunning || core.chatTargetIP.isEmpty)
@@ -244,6 +247,10 @@ struct ChatView: View {
                         micPulse = recording
                     }
                 }
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
                 Button {
                     core.sendChatMessage()
                 } label: {

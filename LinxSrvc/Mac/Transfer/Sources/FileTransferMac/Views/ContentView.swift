@@ -73,6 +73,105 @@ struct MacTextField: NSViewRepresentable {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+//  Native NSTextView wrapper — multiline composer with Enter-to-send
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Multiline chat composer. Enter sends, Shift+Enter inserts a line break;
+/// IME composition is left alone so candidates can be confirmed normally.
+struct MacTextView: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    var isDisabled: Bool = false
+    var bordered: Bool = true
+    var onSubmit: (() -> Void)? = nil
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = bordered ? .bezelBorder : .noBorder
+
+        let view = PlaceholderTextView()
+        view.placeholderString = placeholder
+        view.isEditable = !isDisabled
+        view.isSelectable = !isDisabled
+        view.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        view.isRichText = false
+        view.textContainerInset = NSSize(width: 5, height: 4)
+        view.textContainer?.widthTracksTextView = true
+        view.autoresizingMask = [.width]
+        view.delegate = context.coordinator
+        scroll.documentView = view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? PlaceholderTextView else { return }
+        if view.string != text {
+            view.string = text
+        }
+        view.placeholderString = placeholder
+        view.isEditable = !isDisabled
+        view.isSelectable = !isDisabled
+        scroll.borderType = bordered ? .bezelBorder : .noBorder
+        context.coordinator.onSubmit = onSubmit
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        private var text: Binding<String>
+        var onSubmit: (() -> Void)?
+
+        init(text: Binding<String>) {
+            self.text = text
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView else { return }
+            text.wrappedValue = view.string
+        }
+
+        func textView(_ view: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard commandSelector == #selector(NSResponder.insertNewline(_:)) else {
+                return false
+            }
+            if view.hasMarkedText() {
+                return false
+            }
+            let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+            if shift {
+                return false
+            }
+            onSubmit?()
+            return true
+        }
+    }
+}
+
+/// Draws a placeholder while the composer is empty; NSTextView has no native one.
+final class PlaceholderTextView: NSTextView {
+    var placeholderString = "" {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ rect: NSRect) {
+        super.draw(rect)
+        guard string.isEmpty, !placeholderString.isEmpty else { return }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: NSColor.placeholderTextColor
+        ]
+        let origin = NSPoint(x: textContainerInset.width,
+                             y: textContainerInset.height)
+        (placeholderString as NSString).draw(at: origin, withAttributes: attributes)
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 //  Shared: visual language
 // ──────────────────────────────────────────────────────────────────────────────
 

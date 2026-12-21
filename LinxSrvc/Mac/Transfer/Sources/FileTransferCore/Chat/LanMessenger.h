@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -27,6 +28,8 @@
 #define LAN_CHUNK_BODY (32 * 1024)
 /** Sanity cap on pieces per message */
 #define LAN_MAX_FRAGS 64
+/** Max chat text the fragment protocol can carry; device names keep the smaller LAN_MAX_TEXT */
+#define LAN_MAX_CHAT_TEXT (LAN_CHUNK_BODY * LAN_MAX_FRAGS)
 /** Images are far larger than text; give them time to arrive and be reassembled */
 #define LAN_IMAGE_ACK_TIMEOUT_MS 15000
 /** How long a half-assembled message is kept */
@@ -103,7 +106,7 @@ public:
     /** Announce now and re-push the peer table via CLEAR + ADD */
     void refresh();
     /** Queue a text message to a peer */
-    int sendText(const std::string& ip, int port, const std::string& text);
+    int sendChatText(const std::string& ip, int port, const std::string& text);
     /** Queue a base64 image to a peer (must already be compressed by the caller) */
     int sendImage(const std::string& ip, int port, const std::string& base64);
     /** Queue a base64 AAC voice memo to a peer (same size cap as images) */
@@ -170,8 +173,9 @@ private:
         const std::string& body);
 
     static long long nowMs();
-    /** Replaces delimiters and newlines so they cannot break the wire format */
-    static std::string sanitize(const std::string& in);
+    /** Replaces delimiters and trims at maxBytes; chat bodies also keep line breaks */
+    static std::string sanitize(const std::string& in, size_t maxBytes,
+                                bool keepNewlines = false);
 
     std::atomic<bool> m_running;
     std::string m_device;
@@ -200,7 +204,7 @@ private:
     /** key = "ip:port" */
     std::map<std::string, LanPeer> m_peers;
 
-    /** Outbox: sendText() appends, sendLoop() does the work */
+    /** Outbox: sendChatText() appends, sendLoop() does the work */
     std::mutex m_outMutex;
     std::condition_variable m_outCv;
     std::deque<LanOutgoing> m_outbox;
