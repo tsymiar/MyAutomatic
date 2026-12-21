@@ -43,7 +43,7 @@ if(JETSON_TARGET)
             if(APT_GET_FOUND EQUAL 0)
                 message(STATUS "Start install missing OpenGL/EGL development packages by apt...")
                 execute_process(COMMAND
-                    sudo apt-get install -y
+                    sudo -n apt-get install -y
                     libegl1-mesa-dev
                     libopengl-dev
                 )
@@ -136,7 +136,7 @@ else()
     execute_process(COMMAND which apt-get RESULT_VARIABLE APT_GET_FOUND)
     execute_process(COMMAND which yum RESULT_VARIABLE YUM_FOUND)
     execute_process(COMMAND which brew RESULT_VARIABLE BREW_FOUND)
-    if(NOT FFMPEG_FOUND EQUAL 1)
+    if(FFMPEG_FOUND EQUAL 1)
         if(APT_GET_FOUND EQUAL 0)
             set(PACKAGE_MANAGER "apt-get")
         elseif(YUM_FOUND EQUAL 0)
@@ -146,8 +146,9 @@ else()
         else()
             message(FATAL_ERROR "No package manager(apt-get|yum|brew) found, please manually install missing dependencies")
         endif()
+        message(WARNING "ffmpeg not found; trying to install via ${PACKAGE_MANAGER} (sudo required)")
         execute_process(COMMAND 
-            sudo ${PACKAGE_MANAGER} install -y
+            sudo -n ${PACKAGE_MANAGER} install -y
             ffmpeg
             libavcodec-dev
             libavformat-dev
@@ -157,7 +158,7 @@ else()
             libsdl2-dev
         )
     endif()
-    find_package(SDL2)
+    find_package(SDL2 CONFIG QUIET)
     if (NOT SDL2_FOUND)
         message("## SDL2 Not found, skip [${PROJECT_NAME}] building")
         return()
