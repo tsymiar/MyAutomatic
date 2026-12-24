@@ -275,11 +275,30 @@ extension TransferCore {
         }
     }
 
-    /// Clear settled rows and the received list; in-flight rows stay for their callback.
+    /// Clear keeps cancelled rows in the task list: the peer may still hold a
+    /// partial file from a cancelled send (see `pendingPartialNames`), so the
+    /// row stays as a reminder until it is deleted from its context menu.
+    private func keptByClear(_ task: TransferTask) -> Bool {
+        task.status == .cancelled
+    }
+
+    /// True when Clear would remove something — cancelled rows alone don't count.
+    var hasClearableHistory: Bool {
+        if !receivedFiles.isEmpty { return true }
+        return transferTasks.contains { task in
+            !keptByClear(task)
+                && !inFlightSendTaskIDs.contains(task.id)
+                && !inFlightReceiveTaskIDs.contains(task.id)
+        }
+    }
+
+    /// Clear settled rows and the received list; in-flight rows stay for their
+    /// callback, cancelled rows stay until individually deleted.
     func clearFinishedHistory() {
         pruneHistory()  // GC so orphan rows can go too
         transferTasks.removeAll { task in
-            !inFlightSendTaskIDs.contains(task.id)
+            !keptByClear(task)
+                && !inFlightSendTaskIDs.contains(task.id)
                 && !inFlightReceiveTaskIDs.contains(task.id)
         }
         receivedFiles.removeAll()

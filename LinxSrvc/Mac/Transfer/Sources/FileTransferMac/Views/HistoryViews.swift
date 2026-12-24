@@ -15,14 +15,14 @@ struct TransferLogView: View {
                     .font(.title2.bold())
                 Spacer()
 
-                if !core.transferTasks.isEmpty || !core.receivedFiles.isEmpty {
+                if core.hasClearableHistory {
                     Button("Clear") {
                         core.clearFinishedHistory()
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
                     .disabled(core.isBusy)
-                    .help("Clear finished transfer history")
+                    .help("Clear finished transfer history (cancelled rows are kept)")
                     .accessibilityLabel("Clear transfer history")
                 }
             }
