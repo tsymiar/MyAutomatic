@@ -32,14 +32,13 @@ extension TransferCore {
             discoveryCallbackRef = discoveryTrampoline
         }
         peerDiscoveryActive = true
+        appendLog("LAN discovery: listening on udp/\(discoveryPort) via \(discoveryAddress)")
         let started = ft_start_discovery(engine, discoveryCallbackRef,
                                          Unmanaged.passUnretained(self).toOpaque())
-        if started {
-            appendLog("LAN discovery listener started on udp/\(discoveryPort)")
-        } else {
+        if !started {
             peerDiscoveryActive = false
-            appendLog("ERROR: LAN discovery listener failed to bind udp/\(discoveryPort) "
-                      + "(port in use, or not joined to \(discoveryAddress)?)")
+            appendLog("LAN discovery listener failed to bind udp/\(discoveryPort) "
+                      + "(port in use, or not joined to \(discoveryAddress)?)", level: .error)
             destroyEngineIfIdle()  // don't leak the engine on a failed bind
         }
     }
@@ -48,15 +47,15 @@ extension TransferCore {
     func applyDiscoveryEndpoint() {
         guard let engine = handle else { return }
         guard let port = UInt16(discoveryPort), port > 0 else {
-            appendLog("ERROR: invalid discovery port \(discoveryPort)")
+            appendLog("Invalid discovery port \(discoveryPort)", level: .error)
             return
         }
         guard ft_set_discovery_endpoint(engine, discoveryAddress, port) else {
-            appendLog("ERROR: invalid discovery address \(discoveryAddress)")
+            appendLog("Invalid discovery address \(discoveryAddress)", level: .error)
             return
         }
         if peerDiscoveryActive && discoverPeers {
-            stopPeerDiscovery()
+            pausePeerDiscovery()
             startPeerDiscovery()
         }
         if isServerRunning && beaconOn {
@@ -65,15 +64,15 @@ extension TransferCore {
         }
     }
 
-    /// Stop the peer beacon listener and release the engine if nothing else needs it.
-    func stopPeerDiscovery() {
+    /// Pause the peer beacon listener and release the engine if nothing else needs it.
+    func pausePeerDiscovery() {
         guard peerDiscoveryActive else { return }
         if let engine = handle {
             ft_stop_discovery(engine)
         }
         peerDiscoveryActive = false
         discoveredServers.removeAll()
-        appendLog("LAN discovery listener stopped")
+        appendLog("LAN discovery listener paused")
         destroyEngineIfIdle()
     }
 

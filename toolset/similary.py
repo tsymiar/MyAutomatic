@@ -5,9 +5,9 @@ import difflib
 import argparse
 import fnmatch
 from colorama import Fore, init
-from collections import defaultdict
+from collections import Counter, defaultdict
 import re
-import json, builtins, atexit
+import json, builtins, atexit, sys
 
 Style = None
 init(autoreset=True)
@@ -36,7 +36,20 @@ class EmptyStyle:
     def __getattr__(self, name):
         return ""
 
-_TEXT_EXTS = set(COMMENT_PATTERNS.keys()).union({".txt", ".md", ".json", ".yml", ".yaml"})
+# 参与比对的文本扩展名
+_TEXT_EXTS = set(COMMENT_PATTERNS.keys()).union({
+    ".txt", ".md", ".json", ".yml", ".yaml",
+    ".h", ".hpp", ".cc", ".cxx", ".cmake", ".toml", ".ini", ".cfg",
+    ".log", ".sh", ".bat",
+})
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def compact_code(line: str) -> str:
+    """去掉空白字符：缩进与空格差异不应影响重复率"""
+    return _WHITESPACE_RE.sub("", line)
+
 
 def is_text_file(file_path):
     file_ext = os.path.splitext(file_path)[1].lower()
@@ -87,7 +100,9 @@ def deal_comments_by_state_machine(code, file_ext):
     non_code_exts = {".txt", ".md", ".json", ".yml", ".yaml"}
     if file_ext in non_code_exts:
         lines = code.splitlines() if isinstance(code, str) else list(code)
-        return lines, list(range(len(lines)))
+        pairs = [(compact_code(l), i) for i, l in enumerate(lines)]
+        pairs = [(l, i) for l, i in pairs if l]
+        return [l for l, _ in pairs], [i for _, i in pairs]
 
     lines = code.splitlines() if isinstance(code, str) else list(code)
 
@@ -174,7 +189,7 @@ def deal_comments_by_state_machine(code, file_ext):
             buf.append(ch)
             i += 1
 
-        out_text = "".join(buf).rstrip()
+        out_text = compact_code("".join(buf))
         if out_text:
             out_lines.append(out_text)
             out_orig_idxs.append(idx)
@@ -240,8 +255,9 @@ def _deal_single_line_comments(code_lines, line_marker):
 
 def _process_block_comments(code_lines, line_marker):
     processed = []
+    processed_idx = []
     in_block_comment = False
-    for _, (line, keep) in enumerate(zip(code_lines, line_marker)):
+    for idx, (line, keep) in enumerate(zip(code_lines, line_marker)):
         if in_block_comment:
             if '*/' in line:
                 end_pos = line.find('*/') + 2
@@ -258,11 +274,15 @@ def _process_block_comments(code_lines, line_marker):
             end_pos = line.find('*/') + 2
             line = (line[:start_pos] + line[end_pos:]).strip()
         if keep and line.strip():
-            processed.append(line.rstrip())
-    return processed
+            compact = compact_code(line)
+            if compact:
+                processed.append(compact)
+                processed_idx.append(idx)
+    return processed, processed_idx
 
 
 def deal_comments_by_line_marker(file_ext, code):
+    """行标记算法：整行含注释即丢弃；返回 (代码行列表, 原行号下标列表)"""
     patterns = COMMENT_PATTERNS.get(file_ext, [])
     if isinstance(code, str):
         code_lines = code.splitlines()
@@ -275,35 +295,42 @@ def deal_comments_by_line_marker(file_ext, code):
     _deal_single_line_comments(code_lines, line_marker)
     return _process_block_comments(code_lines, line_marker)
 
-def strip_comments(file_ext, code, use_state_machine):
-    if not use_state_machine:
-        striped_lines = deal_comments_by_line_marker(file_ext, code)
-    else:
-        striped_lines, original_lines = deal_comments_by_state_machine(code, file_ext)
-        original_lines = [str(i + 1) for i in original_lines]
-        print([f"{line}  # Original line: {orig}" for line, orig in zip(striped_lines, original_lines)])
-    return striped_lines
+def strip_comments(file_ext, code, fast_strip):
+    """返回 (有效行列表, 每行对应的原始行号下标)"""
+    if fast_strip:
+        return deal_comments_by_line_marker(file_ext, code)
+    return deal_comments_by_state_machine(code, file_ext)
 
-def parse_file(file_path, use_state_machine, cache=None):
+def parse_file(file_path, fast_strip=False, cache=None):
     if cache is None:
         cache = {}
-    if file_path in cache:
-        return cache[file_path]
+    key = (file_path, fast_strip)
+    if key in cache:
+        return cache[key]
     try:
         is_text, file_ext = is_text_file(file_path)
         if not is_text:
-            cache[file_path] = ([], 0)
-            return [], 0
+            cache[key] = ([], [], 0)
+            return [], [], 0
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
-        original_lines = content.count("\n") + 1
-        lines = (strip_comments(file_ext, content, use_state_machine), original_lines)
-        cache[file_path] = lines
-        return lines
+        total_lines = content.count("\n") + 1
+        lines, orig_idx = strip_comments(file_ext, content, fast_strip)
+        cache[key] = (lines, orig_idx, total_lines)
+        return lines, orig_idx, total_lines
     except Exception as e:
-        print(f"{Fore.RED}文件读取错误 {os.path.basename(file_path)}: {str(e)}")
-        cache[file_path] = ([], 0)
-        return [], 0
+        sys.stderr.write(f"{Fore.RED}文件读取错误 {os.path.basename(file_path)}: {str(e)}\n")
+        cache[key] = ([], [], 0)
+        return [], [], 0
+
+
+def read_raw_lines(file_path):
+    """原始行内容：diff 展示用"""
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().splitlines()
+    except Exception:
+        return []
 
 def normalize_exts(ext_values):
     """把 --ignore-ext 输入规范为带点小写扩展名列表（兼容 `.LOG` / `log` / `*.log`）"""
@@ -319,13 +346,42 @@ def normalize_exts(ext_values):
                 normalized.append(ext)
     return normalized
 
-def build_index(directory, ignore_dirs, ignore_files, ignore_exts=()):
-    index = defaultdict(list)
+def normalize_paths(path_values):
+    """把 --exclude 输入规范为绝对真实路径，便于前缀比较"""
+    normalized = []
+    for value in path_values or []:
+        value = str(value).strip()
+        if not value:
+            continue
+        real = os.path.realpath(os.path.abspath(value))
+        if real not in normalized:
+            normalized.append(real)
+    return normalized
+
+
+def is_excluded(path, exclude_paths):
+    """路径命中排除表（自身或其子路径）"""
+    if not exclude_paths:
+        return False
+    real = os.path.realpath(path)
+    for excluded in exclude_paths:
+        if real == excluded or real.startswith(excluded + os.sep):
+            return True
+    return False
+
+
+def build_index(directory, ignore_dirs, ignore_files, ignore_exts=(), exclude_paths=()):
+    """相对路径 -> 绝对路径；同名但不同目录的文件不会被匹配"""
+    index = {}
     ignore_dirs = set(ignore_dirs)
     ignore_files = set(ignore_files)
     ignore_exts = set(normalize_exts(ignore_exts))
+    exclude_paths = normalize_paths(exclude_paths)
     for root, dirs, files in os.walk(directory, True):
-        dirs[:] = [d for d in dirs if d not in ignore_dirs]
+        # 排除目录整棵子树跳过，不再下钻
+        dirs[:] = [d for d in dirs
+                   if d not in ignore_dirs
+                   and not is_excluded(os.path.join(root, d), exclude_paths)]
         for f in files:
             is_text, file_ext = is_text_file(f)
             if file_ext in ignore_exts:
@@ -335,63 +391,51 @@ def build_index(directory, ignore_dirs, ignore_files, ignore_exts=()):
             if any(fnmatch.fnmatch(f, pattern) for pattern in ignore_files):
                 continue
             path = os.path.join(root, f)
+            if is_excluded(path, exclude_paths):
+                continue
             rel_path = os.path.relpath(path, directory)
-            index[f].append(rel_path)
+            index[rel_path] = path
     return index
 
-def generate_diff(file1, file2, use_state_machine):
-    lines1, orig1 = parse_file(file1, use_state_machine)
-    lines2, orig2 = parse_file(file2, use_state_machine)
+def generate_diff(lines1, idx1, lines2, idx2, raw1, raw2):
+    """差异行用原始文件内容与真实行号"""
     differ = difflib.SequenceMatcher(None, lines1, lines2)
     diff = []
-
-    def calculate_original_line_map(lines, orig_count):
-        line_map = []
-        current_line = 1
-        for _ in lines:
-            line_map.append(min(current_line, orig_count))
-            current_line += 1
-        return line_map
-
-    line_map1 = calculate_original_line_map(lines1, orig1)
-    line_map2 = calculate_original_line_map(lines2, orig2)
     for tag, i1, i2, j1, j2 in differ.get_opcodes():
         if tag == "equal":
             continue
-        if tag == "delete":
+        if tag in ("delete", "replace"):
             for ln in range(i1, i2):
-                diff.append(f"{Fore.RED}- [{line_map1[ln]:04}] {lines1[ln]}")
-        elif tag == "insert":
+                diff.append(f"{Fore.RED}- [{idx1[ln] + 1:04}] {raw1[idx1[ln]]}")
+        if tag in ("insert", "replace"):
             for ln in range(j1, j2):
-                diff.append(f"{Fore.GREEN}+ [{line_map2[ln]:04}] {lines2[ln]}")
-        elif tag == "replace":
-            for ln in range(i1, i2):
-                diff.append(f"{Fore.RED}- [{line_map1[ln]:04}] {lines1[ln]}")
-            for ln in range(j1, j2):
-                diff.append(f"{Fore.GREEN}+ [{line_map2[ln]:04}] {lines2[ln]}")
+                diff.append(f"{Fore.GREEN}+ [{idx2[ln] + 1:04}] {raw2[idx2[ln]]}")
     return "\n".join(diff)
 
 def calculate_similarity(lines1, lines2, orig1, orig2):
-    set1 = set(lines1)
-    set2 = set(lines2)
-    common = len(set1 & set2)
-    denominator = max(len(set1), len(set2)) or 1
+    # 重复行按出现次数取交集：同一行出现 3 次算 3 行重复
+    common = sum((Counter(lines1) & Counter(lines2)).values())
+    denominator = max(len(lines1), len(lines2)) or 1
     return {
         "ratio": common / denominator,
         "common": common,
         "orig1": orig1,
         "orig2": orig2,
-        "valid1": len(set1),
-        "valid2": len(set2),
+        "valid1": len(lines1),
+        "valid2": len(lines2),
     }
 
-def file_compare(file1, file2, base_dir, show_diff, use_state_machine=False):
-    lines1, orig1 = parse_file(file1, use_state_machine)
-    lines2, orig2 = parse_file(file2, use_state_machine)
+def file_compare(file1, file2, base_dir, show_diff, fast_strip=False):
+    lines1, idx1, orig1 = parse_file(file1, fast_strip)
+    lines2, idx2, orig2 = parse_file(file2, fast_strip)
     result = calculate_similarity(lines1, lines2, orig1, orig2)
+    diff = ""
+    if show_diff:
+        diff = generate_diff(lines1, idx1, lines2, idx2,
+                             read_raw_lines(file1), read_raw_lines(file2))
     result.update(
         {
-            "diff": generate_diff(file1, file2, use_state_machine) if show_diff else "",
+            "diff": diff,
             "file_name": os.path.relpath(file1, base_dir),
             "path1": file1,
             "path2": file2,
@@ -402,41 +446,35 @@ def file_compare(file1, file2, base_dir, show_diff, use_state_machine=False):
     )
     return result
 
-def dir_compare(dir1, dir2, show_diff, ignore_dirs, ignore_files, ignore_exts=()):
-    index1 = build_index(dir1, ignore_dirs, ignore_files, ignore_exts)
-    index2 = build_index(dir2, ignore_dirs, ignore_files, ignore_exts)
+def dir_compare(dir1, dir2, show_diff, ignore_dirs, ignore_files, ignore_exts=(),
+                exclude_paths=()):
+    index1 = build_index(dir1, ignore_dirs, ignore_files, ignore_exts, exclude_paths)
+    index2 = build_index(dir2, ignore_dirs, ignore_files, ignore_exts, exclude_paths)
     total = defaultdict(int)
     details = []
     unmatched = {"source": [], "target": []}
-    processed_pairs = set()
-    all_files = set(index1.keys()).union(set(index2.keys()))
-    for filename in all_files:
-        paths1 = index1.get(filename, [])
-        paths2 = index2.get(filename, [])
-        if not paths2:
-            unmatched["source"].extend([os.path.join(dir1, p) for p in paths1])
-        if not paths1:
-            unmatched["target"].extend([os.path.join(dir2, p) for p in paths2])
-        for rel_path1 in paths1:
-            full_path1 = os.path.join(dir1, rel_path1)
-            for rel_path2 in paths2:
-                full_path2 = os.path.join(dir2, rel_path2)
-                sorted_pair = tuple(sorted([full_path1, full_path2]))
-                if sorted_pair in processed_pairs:
-                    continue
-                processed_pairs.add(sorted_pair)
-                res = file_compare(
-                    full_path1, full_path2, os.path.dirname(full_path1), show_diff
-                )
-                res["file_name"] = f"{rel_path1} ↔ {rel_path2}"
-                details.append(res)
-                total["common"] += res["common"]
-                total["valid1"] += res["valid1"]
-                total["valid2"] += res["valid2"]
-                total["orig1"] += res["orig1"]
-                total["orig2"] += res["orig2"]
-    unmatched["source"] = list(set(unmatched["source"]))
-    unmatched["target"] = list(set(unmatched["target"]))
+
+    # 按相对路径配对：同名但不同目录的文件不再互相配对
+    for rel_path in sorted(index1):
+        if rel_path not in index2:
+            unmatched["source"].append(rel_path)
+    for rel_path in sorted(index2):
+        if rel_path not in index1:
+            unmatched["target"].append(rel_path)
+
+    for rel_path in sorted(set(index1) & set(index2)):
+        full_path1 = index1[rel_path]
+        full_path2 = index2[rel_path]
+        res = file_compare(
+            full_path1, full_path2, os.path.dirname(full_path1), show_diff
+        )
+        res["file_name"] = rel_path
+        details.append(res)
+        total["common"] += res["common"]
+        total["valid1"] += res["valid1"]
+        total["valid2"] += res["valid2"]
+        total["orig1"] += res["total1"]
+        total["orig2"] += res["total2"]
     denominator = max(total["valid1"], total["valid2"]) or 1
     total["ratio"] = total["common"] / denominator
     return total, details, unmatched
@@ -466,17 +504,13 @@ def print_detail(total, details, unmatched, show_detail, use_color=True):
 
     if unmatched["source"]:
         print(f"\n{color('yellow')}▏ 源目录独有文件 ({len(unmatched['source'])} 个):")
-        for path in unmatched["source"]:
-            print(
-                f"  {color('magenta')}• {os.path.relpath(path, os.path.dirname(path))}"
-            )
+        for rel_path in unmatched["source"]:
+            print(f"  {color('magenta')}• {rel_path}")
 
     if unmatched["target"]:
         print(f"\n{color('yellow')}▏ 目标目录独有文件 ({len(unmatched['target'])} 个):")
-        for path in unmatched["target"]:
-            print(
-                f"  {color('magenta')}• {os.path.relpath(path, os.path.dirname(path))}"
-            )
+        for rel_path in unmatched["target"]:
+            print(f"  {color('magenta')}• {rel_path}")
 
     # 文件列表
     print(f"\n{color('cyan')}=== 匹配文件详情 ({len(details)} 个) ===")
@@ -520,6 +554,19 @@ def parse_arguments():
         default=[],
         help="要忽略的扩展名列表（可重复指定，也可用逗号分隔），如：--ignore-ext=.log --ignore-ext=.tmp,.bak",
     )
+    parser.add_argument(
+        "--exclude",
+        dest="exclude",
+        action="append",
+        default=[],
+        help="要排除的目录或文件路径（可重复指定），整棵子树跳过",
+    )
+    parser.add_argument(
+        "--fast-strip",
+        dest="fast_strip",
+        action="store_true",
+        help="用行标记算法剥注释（更快，但整行含注释即丢弃）",
+    )
     parser.add_argument("--no-color", action="store_true", help="禁用颜色输出")
     parser.add_argument("--json", action="store_true", help="按json格式打印")
 
@@ -529,6 +576,7 @@ def parse_arguments():
     args.ignore_dirs = [d.strip() for d in args.ignore_dirs if d.strip()]
     args.ignore_files = [f.strip() for f in args.ignore_files if f.strip()]
     args.ignore_ext = normalize_exts(args.ignore_ext)
+    args.exclude = normalize_paths(args.exclude)
 
     return args
 
@@ -548,10 +596,6 @@ def _normalize_ratio(info):
 def _normalize_details(details):
     for info in details:
         _normalize_ratio(info)
-        fn = info.get('file_name', '')
-        if '↔' in fn:
-            parts = [s.strip() for s in fn.split('↔', 1)]
-            info['file_name'] = f"{parts[0]} ↔ {parts[1]}"
     return details
 
 
@@ -561,8 +605,8 @@ def _on_json_output_exit():
     _orig_print = builtins.print
     _json_store = {'type': None, 'data': None}
 
-    def _wrap_file_compare(file1, file2, base_dir, show_diff, use_state_machine=False):
-        res = _orig_file_compare(file1, file2, base_dir, show_diff, use_state_machine)
+    def _wrap_file_compare(file1, file2, base_dir, show_diff, fast_strip=False):
+        res = _orig_file_compare(file1, file2, base_dir, show_diff, fast_strip)
         # 目录模式 details 复用同一个 dict
         data = dict(res)
         if 'ratio' in data:
@@ -571,8 +615,10 @@ def _on_json_output_exit():
         _json_store['data'] = data
         return res
 
-    def _wrap_dir_compare(dir1, dir2, show_diff, ignore_dirs, ignore_files, ignore_exts=()):
-        res = _orig_dir_compare(dir1, dir2, show_diff, ignore_dirs, ignore_files, ignore_exts)
+    def _wrap_dir_compare(dir1, dir2, show_diff, ignore_dirs, ignore_files,
+                          ignore_exts=(), exclude_paths=()):
+        res = _orig_dir_compare(dir1, dir2, show_diff, ignore_dirs, ignore_files,
+                                ignore_exts, exclude_paths)
         _json_store['type'] = 'dir'
         total, details, unmatched = res
 
@@ -610,7 +656,8 @@ def main():
         # 文件对比模式
         if os.path.isfile(args.source) and os.path.isfile(args.target):
             result = file_compare(
-                args.source, args.target, os.path.dirname(args.source), args.diff
+                args.source, args.target, os.path.dirname(args.source), args.diff,
+                args.fast_strip
             )
 
             if args.diff and result["diff"]:
@@ -633,6 +680,7 @@ def main():
                 args.ignore_dirs,
                 args.ignore_files,
                 args.ignore_ext,
+                args.exclude,
             )
             if args.diff:
                 print(f"\n{color('cyan')}=== 差异详情 ===")
@@ -645,12 +693,12 @@ def main():
             print_detail(total, details, unmatched, args.detail, not args.no_color)
 
         else:
-            print(f"{color('red')}错误：需要两个文件或两个目录")
+            sys.stderr.write(f"{Fore.RED}错误：需要两个文件或两个目录\n")
 
     except KeyboardInterrupt:
-        print(f"\n{color('red')}操作已中止")
+        sys.stderr.write(f"\n{Fore.RED}操作已中止\n")
     except Exception as e:
-        print(f"{color('red')}错误: {str(e)}")
+        sys.stderr.write(f"{Fore.RED}错误: {str(e)}\n")
 
 
 if __name__ == "__main__":

@@ -4,30 +4,33 @@ import UserNotifications
 
 // ──────────────────────────────────────────────────────────────────────────────
 //  ContentView — 4-tab file transfer UI backed by TransferCore (C++ core)
-//  (shared controls live in TransferComponents.swift)
+//  Shared controls live in TransferComponents.swift.
 // ──────────────────────────────────────────────────────────────────────────────
+
+private enum Tab: Int, CaseIterable {
+    case server, client, chat, history
+}
 
 struct ContentView: View {
     @EnvironmentObject var core: TransferCore
-    @State private var selectedTab = 0
+    @State private var selectedTab: Tab = .server
 
     var body: some View {
         VStack(spacing: 0) {
-            // Picker instead of TabView: NSTabView refusesFirstResponder=YES breaks TextField
-            // focus; MacTextField (native NSTextField) bypasses it.
+            // Picker instead of TabView: NSTabView's refusesFirstResponder breaks
+            // TextField focus; MacTextField (native NSTextField) bypasses it.
             Picker("", selection: $selectedTab) {
-                Label("Server", systemImage: "arrow.down.circle").tag(0)
-                Label("Client", systemImage: "arrow.up.circle").tag(1)
-                Label("Chat", systemImage: "bubble.left.and.bubble.right").tag(2)
-                Label("History", systemImage: "clock").tag(3)
+                Label("Server", systemImage: "arrow.down.circle").tag(Tab.server)
+                Label("Client", systemImage: "arrow.up.circle").tag(Tab.client)
+                Label("Chat", systemImage: "bubble.left.and.bubble.right").tag(Tab.chat)
+                Label("History", systemImage: "clock").tag(Tab.history)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, TransferUI.spacingL)
             .padding(.top, TransferUI.spacingS)
 
-            // Hidden buttons bind ← / → to tab switching (wraps around). A focused
-            // NSTextField field editor consumes arrow keys first, so caret movement
-            // in text fields is unaffected.
+            // Hidden buttons bind ← / → to tab switching; a focused NSTextField
+            // consumes arrow keys first, so caret movement stays intact.
             HStack {
                 Button("Previous Tab") { switchTab(by: -1) }
                     .keyboardShortcut(.leftArrow, modifiers: [])
@@ -41,37 +44,36 @@ struct ContentView: View {
             Divider()
                 .padding(.top, TransferUI.spacingS)
 
-            // Client text field state lives in TransferCore so values persist across tab switches.
             Group {
                 switch selectedTab {
-                case 0: ServerView()
-                case 1: ClientView()
-                case 2: ChatView()
-                case 3: TransferLogView()
-                default: EmptyView()
+                case .server: ServerView()
+                case .client: ClientView()
+                case .chat: ChatView()
+                case .history: TransferLogView()
+                @unknown default: EmptyView()
                 }
             }
-            // New peer message while on another tab: switch or notify per preference.
-            .onChange(of: core.chatMessages.filter { $0.kind == .received }.count) { _ in
-                guard selectedTab != 2, let last = core.chatMessages.last,
+            // New message while on another tab: switch or notify.
+            .onChange(of: core.chatMessages.count) { _ in
+                guard selectedTab != .chat, let last = core.chatMessages.last,
                       last.kind == .received else { return }
                 if core.chatAutoSwitch {
-                    selectedTab = 2
+                    selectedTab = .chat
                 } else {
                     notifyNewMessage(last)
                 }
             }
-            // Request notification permission early so the first one isn't lost.
+            // Request permission early so the first notification isn't lost.
             .onAppear {
                 let center = UNUserNotificationCenter.current()
                 center.delegate = ChatNotificationDelegate.shared
                 center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openChatTab)) { _ in
-                selectedTab = 2
+                selectedTab = .chat
             }
 
-            // Keep the console always present so the window height doesn't jump on the first log or on clear.
+            // Always reserve console space so window height stays stable.
             if core.showLogConsole {
                 Divider()
                 LogConsole(messages: core.logMessages) {
@@ -80,25 +82,24 @@ struct ContentView: View {
                     .frame(height: 140)
             }
         }
-        // Zero minimum height keeps the window from growing when a tab's content
-        // (e.g. the expanded chat controls) requests more than the available space.
+        // Zero min height prevents growth when tab content asks for more space.
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-        // LAN discovery listener runs for the app's lifetime (while enabled) and
-        // prunes stale peers; it backs the Client tab's "Discovered on LAN" list.
+        // Lifetime discovery listener prunes stale peers for the Client tab.
         .task {
             core.startPeerDiscovery()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 core.pruneDiscoveredServers()
             }
-            core.stopPeerDiscovery()
+            core.pausePeerDiscovery()
         }
     }
 
     /// Wrap-around tab switch for the ← / → shortcuts.
     private func switchTab(by delta: Int) {
-        let count = 4
-        selectedTab = ((selectedTab + delta) % count + count) % count
+        let count = Tab.allCases.count
+        let next = (selectedTab.rawValue + delta + count) % count
+        selectedTab = Tab(rawValue: next) ?? .server
     }
 
     /// macOS notification for a peer message (auto-switch off).
@@ -113,7 +114,7 @@ struct ContentView: View {
     }
 }
 
-/// Banner + sound in the foreground (macOS suppresses both by default); taps open the Chat tab.
+/// Foreground banner + sound (suppressed by default); taps open Chat.
 final class ChatNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     static let shared = ChatNotificationDelegate()
 

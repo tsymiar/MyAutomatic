@@ -1,9 +1,9 @@
 # Files Comparison
 
-A **VS Code extension** that compares **two folders** per file and reports
-similarity in a Webview. Comments and blank lines are ignored, so renaming or
-reformatting does not mask a copy. Requires **Python 3** on PATH (`python` on
-Windows); extension id `similarity`.
+A **VS Code extension** that compares **two folders** file by file at matching
+relative paths and reports similarity in a Webview. Comments, blank lines and
+whitespace are ignored, so renaming or reformatting does not mask a copy.
+Requires **Python 3** on PATH (`python` on Windows); extension id `similarity`.
 
 ## Install
 
@@ -48,4 +48,5 @@ and uses a leading dot.
   🔴 < 30%
 - **Summary** — counts, overall similarity, duplicate line total
 
-*Effective lines = original lines − comments − blank lines*.
+*Effective lines = original lines − comments − blank lines; spacing
+inside a line is ignored*.

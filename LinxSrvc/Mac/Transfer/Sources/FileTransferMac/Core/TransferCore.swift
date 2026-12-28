@@ -5,6 +5,12 @@ import Foundation
 import FileTransferCore
 import Combine
 
+enum TransferLogLevel: String {
+    case info = "INFO"
+    case warn = "WARN"
+    case error = "ERROR"
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 //  TransferCore — thin Swift wrapper around the C++ TransferEngine (via C bridge)
 //  @MainActor ensures all @Published mutations happen on the main thread.
@@ -76,7 +82,7 @@ final class TransferCore: ObservableObject {
     @Published var discoverPeers: Bool = TransferCore.initialDiscoverPeers() {
         didSet {
             UserDefaults.standard.set(discoverPeers, forKey: "discoverPeers")
-            if discoverPeers { startPeerDiscovery() } else { stopPeerDiscovery() }
+            if discoverPeers { startPeerDiscovery() } else { pausePeerDiscovery() }
         }
     }
 
@@ -112,7 +118,7 @@ final class TransferCore: ObservableObject {
     /// hidden/shown state survives tab switches — the view is recreated on return.
     @Published var serverProgressBarHidden = false
     private var serverBarAutoHideTask: Task<Void, Never>?
-    private static let serverBarAutoHideDelay: UInt64 = 3_000_000_000
+    private static let serverBarAutoHideDelay: UInt64 = 1_200_000_000
 
     /// Drives the auto-hide from ServerView's onChange(of: progress).
     func handleServerProgressChange(_ newValue: Double) {
@@ -244,7 +250,8 @@ final class TransferCore: ObservableObject {
                 try FileManager.default.createDirectory(atPath: savePath,
                                                         withIntermediateDirectories: true)
             } catch {
-                appendLog("ERROR: Cannot create receive directory \(savePath): \(error.localizedDescription)")
+                appendLog("Cannot create receive directory \(savePath): \(error.localizedDescription)",
+                          level: .error)
             }
             UserDefaults.standard.set(savePath, forKey: "savePath")
             if let engine = handle { ft_set_save_path(engine, savePath) }
@@ -318,8 +325,8 @@ final class TransferCore: ObservableObject {
 
     // MARK: - Logging helper
 
-    func appendLog(_ msg: String) {
-        appendLine("[\(timeFormatter.string(from: Date()))] \(msg)")
+    func appendLog(_ msg: String, level: TransferLogLevel = .info) {
+        appendLine("[\(timeFormatter.string(from: Date()))][\(level.rawValue)][Transfer] \(msg)")
     }
 
     /// Append a log line that already has a timestamp prefix (e.g. from C++ LOG_* macros).

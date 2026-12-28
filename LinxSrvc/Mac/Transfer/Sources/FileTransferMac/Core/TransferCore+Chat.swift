@@ -21,21 +21,22 @@ extension TransferCore {
         guard let chatPortNumber = UInt16(chatPort), chatPortNumber > 0,
               let discoveryPortNumber = UInt16(chatDiscoveryPort),
               discoveryPortNumber > 0 else {
-            appendLog("ERROR: invalid chat port \(chatPort) or discovery port \(chatDiscoveryPort)")
+            appendLog("Invalid chat port \(chatPort) or discovery port \(chatDiscoveryPort)", level: .error)
             return false
         }
         guard !chatRunning else { return true }
 
         ft_chat_set_event_callback(chatEventTrampoline,
                                    Unmanaged.passUnretained(self).toOpaque())
+        appendLog("Chat start: \(chatName) on \(serverIP), chat udp/\(chatPortNumber), "
+                  + "discovery \(chatDiscoveryAddress):\(discoveryPortNumber)")
         let ret = ft_chat_start(chatName, serverIP, chatPortNumber,
                                 discoveryPortNumber, chatDiscoveryAddress)
         guard ret == 0 else {
-            appendLog("ERROR: chat start failed (code \(ret))")
+            appendLog("Chat start failed (code \(ret))", level: .error)
             return false
         }
         chatRunning = true
-        appendLog("LAN chat listening on udp/\(chatPortNumber) as \(chatName)")
         return true
     }
 
@@ -64,7 +65,7 @@ extension TransferCore {
             chatExpectedSends.append(.new)
             chatDraft = ""
         } else {
-            appendLog("ERROR: chat send failed (code \(ret))")
+            appendLog("Chat send failed (code \(ret))", level: .error)
         }
     }
 
@@ -87,7 +88,7 @@ extension TransferCore {
             } else {
                 await speechRecognizer.startRecording()
                 if let err = speechRecognizer.errorMessage {
-                    appendLog("voice input: \(err)")
+                    appendLog("Voice input: \(err)", level: .error)
                 }
             }
         }
@@ -108,7 +109,7 @@ extension TransferCore {
                 voicePlayer.stop()
                 await voiceRecorder.startRecording()
                 if let err = voiceRecorder.errorMessage {
-                    appendLog("voice memo: \(err)")
+                    appendLog("Voice memo: \(err)", level: .error)
                 }
             }
         }
@@ -176,13 +177,13 @@ extension TransferCore {
             // Fallback for already-small JPEGs that ImageIO cannot re-encode.
             let raw64 = raw.base64EncodedString()
             guard raw64.utf8.count <= kChatImageMaxBase64Bytes else {
-                appendLog("ERROR: image could not be compressed below 256KB")
+                appendLog("Image could not be compressed below 256KB", level: .error)
                 return
             }
             base64 = raw64
             jpeg = raw
         } else {
-            appendLog("ERROR: could not read chosen image")
+            appendLog("Could not read chosen image", level: .error)
             return
         }
         let ret = ft_chat_send_image(chatTargetIP, chatTargetPort, base64)
@@ -191,7 +192,7 @@ extension TransferCore {
             chatExpectedSends.append(.new)
             appendLog("Chat: sent image (\(base64.utf8.count) base64 bytes)")
         } else {
-            appendLog("ERROR: image send failed (code \(ret))")
+            appendLog("Image send failed (code \(ret))", level: .error)
         }
     }
 
@@ -200,7 +201,7 @@ extension TransferCore {
         guard chatRunning, !chatTargetIP.isEmpty else { return }
         let base64 = data.base64EncodedString()
         guard base64.utf8.count <= kChatImageMaxBase64Bytes else {
-            appendLog("ERROR: voice memo exceeds the 256KB wire limit")
+            appendLog("Voice memo exceeds the 256KB wire limit", level: .error)
             return
         }
         let ret = ft_chat_send_audio(chatTargetIP, chatTargetPort, base64)
@@ -209,7 +210,7 @@ extension TransferCore {
             chatExpectedSends.append(.new)
             appendLog(String(format: "Chat: sent voice memo (%.1fs)", duration))
         } else {
-            appendLog("ERROR: voice memo send failed (code \(ret))")
+            appendLog("Voice memo send failed (code \(ret))", level: .error)
         }
     }
 
@@ -289,7 +290,7 @@ extension TransferCore {
                 .first(where: { $0.value.1 == id })?.key else { return }
             if let index = chatMessages.firstIndex(where: { $0.id == messageID }) {
                 chatMessages[index].status = delivered ? .delivered : .failed
-                if !delivered && !detail.isEmpty { appendLog("Chat: \(detail)") }
+                if !delivered && !detail.isEmpty { appendLog("Chat: \(detail)", level: .error) }
             }
             chatPendingMessages.removeValue(forKey: messageID)
         default:
@@ -356,7 +357,7 @@ extension TransferCore {
             ret = ft_chat_send_text(message.peerIP, message.peerPort, message.text)
         }
         guard ret == 0 else {
-            appendLog("ERROR: retry failed (code \(ret))")
+            appendLog("Retry failed (code \(ret))", level: .error)
             return
         }
         chatMessages[index].status = .sending

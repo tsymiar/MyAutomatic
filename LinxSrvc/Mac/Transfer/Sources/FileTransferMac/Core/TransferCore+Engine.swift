@@ -17,7 +17,7 @@ extension TransferCore {
         guard let engine else {
             status.client = "Failed to create instance"
             status.server = status.client
-            appendLog("ERROR: \(status.server)")
+            appendLog(status.server, level: .error)
             return nil
         }
         ft_set_save_path(engine, savePath)
@@ -25,11 +25,11 @@ extension TransferCore {
         // Push the persisted toggle (the engine defaults to broadcasting).
         ft_set_discovery_enabled(engine, beaconOn)
         if UInt16(discoveryPort) == nil {
-            appendLog("ERROR: invalid discovery port \(discoveryPort), using default")
+            appendLog("Invalid discovery port \(discoveryPort), using default", level: .warn)
         }
         if !ft_set_discovery_endpoint(engine, discoveryAddress,
                                       UInt16(discoveryPort) ?? 0) {
-            appendLog("ERROR: invalid discovery address \(discoveryAddress)")
+            appendLog("Invalid discovery address \(discoveryAddress)", level: .error)
         }
         installCallbacks(engine)
         return engine
@@ -85,7 +85,7 @@ extension TransferCore {
         guard !isServerRunning else { return }
         guard let port = UInt16(defaultPort), port > 0 else {
             status.server = "Invalid default port: \(defaultPort)"
-            appendLog("ERROR: \(status.server)")
+            appendLog(status.server, level: .error)
             return
         }
         startFtfServer(port: port)
@@ -103,6 +103,9 @@ extension TransferCore {
             handle = created
         }
 
+        appendLog("Start listening: tcp/\(port) on \(TransferCore.resolveLocalIP()), "
+                  + "beacon \(beaconOn ? "on" : "off"), "
+                  + "discovery \(discoveryAddress):\(discoveryPort)")
         let ret = ft_start_server(engine, port)
         if ret == 0 {
             devices = []
@@ -110,10 +113,9 @@ extension TransferCore {
             isServerRunning = true
             activeServerPort = port
             status.server = "Server running on port \(port)"
-            appendLog(status.server)
         } else {
             status.server = "Server start failed (code \(ret))"
-            appendLog("ERROR: \(status.server)")
+            appendLog(status.server, level: .error)
             destroyEngineIfIdle()
         }
     }
@@ -125,7 +127,7 @@ extension TransferCore {
         activeServerPort = 0
         devices = []
         resetProgressIfIdle()
-        status.server = "Server stopped"
+        status.server = "FileTransfer Server stopped"
         appendLog(status.server)
         destroyEngineIfIdle()
     }
@@ -185,7 +187,7 @@ extension TransferCore {
         }
         isConnecting = true
         status.client = "Connecting to \(host):\(port)…"
-        appendLog(status.client)
+        appendLog("Connect: \(host):\(port) from \(TransferCore.resolveLocalIP())")
 
         // ft_connect has a 3s connect timeout; keep it off the main thread.
         inflightCalls += 1
@@ -203,10 +205,9 @@ extension TransferCore {
                     self.targetPort = String(port)
                     self.resetProgress()
                     self.status.client = "Connected to \(host):\(port)"
-                    self.appendLog(self.status.client)
                 } else {
                     self.status.client = "Connection to \(host):\(port) failed (code \(ret))"
-                    self.appendLog("ERROR: \(self.status.client)")
+                    self.appendLog(self.status.client, level: .error)
                     // A running server keeps the shared engine; only an idle engine is destroyed.
                     self.destroyEngineIfIdle()
                 }

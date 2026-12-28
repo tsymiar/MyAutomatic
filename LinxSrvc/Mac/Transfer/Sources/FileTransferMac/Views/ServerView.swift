@@ -111,7 +111,7 @@ struct ServerView: View {
                     Button {
                         guard let port = UInt16(portText), port > 0 else {
                             core.status.server = "Invalid port number: \(portText)"
-                            core.appendLog("ERROR: \(core.status.server)")
+                            core.appendLog(core.status.server, level: .error)
                             return
                         }
                         core.startFtfServer(port: port)

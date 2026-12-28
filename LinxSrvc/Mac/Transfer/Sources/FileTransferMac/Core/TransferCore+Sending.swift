@@ -82,13 +82,13 @@ extension TransferCore {
         case -2:
             // CANCELLED callback already set .cancelled - do not overwrite with .failed.
             status.client = "Send cancelled"
-            appendLog("\(status.client): \(fileName)")
+            appendLog("\(status.client): \(fileName)", level: .warn)
             pendingPartialNames.append(fileName)
             // Cancelling stops the whole queue; remaining files are not sent.
             sendQueue.removeAll()
         default:
             status.client = "Send failed (code \(ret))"
-            appendLog("\(status.client): \(fileName)")
+            appendLog("\(status.client): \(fileName)", level: .error)
             if let idx { transferTasks[idx].status = .failed }
         }
         if let idx {
@@ -125,12 +125,12 @@ extension TransferCore {
         let host = targetIP.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else {
             status.client = "No target IP for the active connection"
-            appendLog("ERROR: \(status.client)")
+            appendLog(status.client, level: .error)
             return
         }
         guard let port = UInt16(targetPort), port > 0 else {
             status.client = "Invalid port number: \(targetPort)"
-            appendLog("ERROR: \(status.client)")
+            appendLog(status.client, level: .error)
             return
         }
         disconnectToken &+= 1
@@ -154,12 +154,12 @@ extension TransferCore {
                 } else if ret == -8 {
                     // Cancelled (local/peer): the CANCELLED callback already set .cancelled.
                     self.status.client = "Pull cancelled"
-                    self.appendLog("\(self.status.client): \(name)")
+                    self.appendLog("\(self.status.client): \(name)", level: .warn)
                 } else {
                     self.status.client = ret == -5
                         ? "File not found on peer: \(name)"
                         : "Pull failed (code \(ret))"
-                    self.appendLog("ERROR: \(self.status.client)")
+                    self.appendLog(self.status.client, level: .error)
                     if let idx = self.transferTasks.lastIndex(where: {
                         $0.fileName == name && $0.direction == .receiving
                             && $0.status != .completed
@@ -179,7 +179,6 @@ extension TransferCore {
     func cancelTransfer() {
         guard isBusy, let engine = handle else { return }
         ft_cancel_transfer(engine)
-        appendLog("Cancel requested — waiting for the current chunk to finish…")
     }
 
     /// Delete partial files left on the peer by cancelled sends (CMD_DELETE,
@@ -189,7 +188,7 @@ extension TransferCore {
         let names = pendingPartialNames
         pendingPartialNames = []
         guard isConnected, let engine = handle else {
-            appendLog("ERROR: Cannot delete partial: not connected")
+            appendLog("Cannot delete partial: not connected", level: .error)
             pendingPartialNames = names
             return
         }
@@ -208,7 +207,8 @@ extension TransferCore {
                     self.scheduleAutoDisconnect(after: 2.0)
                 } else {
                     self.pendingPartialNames = failed
-                    self.appendLog("ERROR: Delete partial failed: \(failed.joined(separator: ", "))")
+                    self.appendLog("Delete partial failed: \(failed.joined(separator: ", "))",
+                                   level: .error)
                 }
             }
         }

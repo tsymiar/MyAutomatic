@@ -6,11 +6,75 @@ set -e
 #   ./build_app.sh app      # force macOS app build (needs macOS + Swift)
 #   ./build_app.sh test     # force transfer build (macOS/Linux, C++ core only)
 #   ./build_app.sh clean    # remove build outputs (.build, FileTransferMac.app)
+#   CODESIGN_IDENTITY="..." ./build_app.sh app  # use a specific signing cert
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CORE_DIR="${SCRIPT_DIR}/Sources/FileTransferCore"
 TEST_SRC="${SCRIPT_DIR}/test/main.cpp"
 TEST_OUT_DIR="${SCRIPT_DIR}/.build/test"
+
+# Create the default self-signed code signing cert on demand so a fixed
+# identity is available without manual Keychain Access steps.
+ensure_sign_identity() {
+    local identity="$1"
+    if security find-identity -v -p codesigning | grep -Fq "\"${identity}\""; then
+        return 0
+    fi
+    if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+        echo "ERROR: codesigning identity not found: ${identity}" >&2
+        exit 1
+    fi
+    # System LibreSSL writes legacy PKCS#12 that security import accepts;
+    # Homebrew OpenSSL 3 defaults to modern MAC/ciphers that Keychain rejects.
+    local openssl_bin="/usr/bin/openssl"
+    [ -x "${openssl_bin}" ] || openssl_bin="openssl"
+    if ! command -v "${openssl_bin}" >/dev/null 2>&1; then
+        echo "ERROR: openssl not found, cannot create '${identity}'" >&2
+        exit 1
+    fi
+
+    echo "==> Creating code signing cert '${identity}' ..."
+    local tmp
+    tmp=$(mktemp -d)
+    trap 'rm -rf "${tmp}"' EXIT
+    cat > "${tmp}/openssl.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = v3_code_signing
+prompt = no
+[dn]
+CN = ${identity}
+[v3_code_signing]
+keyUsage = critical, digitalSignature
+extendedKeyUsage = codeSigning
+basicConstraints = critical, CA:FALSE
+EOF
+    "${openssl_bin}" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/key.pem" -out "${tmp}/cert.pem" \
+        -days 3650 -config "${tmp}/openssl.cnf"
+    local p12_pass
+    p12_pass=$("${openssl_bin}" rand -hex 16)
+    "${openssl_bin}" pkcs12 -export \
+        -inkey "${tmp}/key.pem" -in "${tmp}/cert.pem" \
+        -name "${identity}" \
+        -out "${tmp}/cert.p12" -passout "pass:${p12_pass}"
+
+    local keychain="${HOME}/Library/Keychains/login.keychain-db"
+    if security find-certificate -c "${identity}" -k "${keychain}" >/dev/null 2>&1; then
+        echo "==> Removing incomplete certificate '${identity}' ..."
+        security delete-certificate -c "${identity}" "${keychain}" \
+            || echo "    WARNING: could not remove incomplete cert" >&2
+    fi
+    security import "${tmp}/cert.p12" -k "${keychain}" -P "${p12_pass}" \
+        -T /usr/bin/codesign -T /usr/bin/security
+    security add-trusted-cert -r trustRoot -k "${keychain}" "${tmp}/cert.pem" \
+        || echo "    WARNING: could not set cert trust; signing continues"
+
+    if ! security find-identity -v -p codesigning | grep -Fq "\"${identity}\""; then
+        echo "ERROR: created '${identity}' but codesign cannot see it" >&2
+        exit 1
+    fi
+}
 
 # ── macOS app: FileTransfer.app from Swift Package Manager ──────────
 build_app() {
@@ -86,17 +150,18 @@ build_app() {
 </plist>
 PLIST
 
-    # ── Ad-hoc sign ──────────────────────────────────────────────
-    # Gives the bundle a stable code identity so macOS can remember the
-    # Local Network permission grant. Without it, LAN transfers fail with
-    # EHOSTUNREACH ("No route to host") while 127.0.0.1 keeps working.
-    if command -v codesign >/dev/null 2>&1; then
-        echo "==> Ad-hoc signing ${APP_BUNDLE} ..."
-        codesign --force --deep --sign - "${SCRIPT_DIR}/${APP_BUNDLE}" \
-            || echo "    WARNING: codesign failed, continuing unsigned"
-    else
-        echo "    WARNING: codesign not found, skipping signature"
+    # ── Sign with a fixed identity ──────────────────────────────
+    # Local Network privacy tracks the app by code signing identity and
+    # executable UUID; a fixed identity keeps one permission entry across
+    # rebuilds. Set CODESIGN_IDENTITY to a Developer ID certificate.
+    local identity="${CODESIGN_IDENTITY:-FileTransferMac Local}"
+    if ! command -v codesign >/dev/null 2>&1; then
+        echo "ERROR: codesign not found" >&2
+        exit 1
     fi
+    ensure_sign_identity "${identity}"
+    echo "==> Signing ${APP_BUNDLE} with '${identity}' ..."
+    codesign --force --deep --sign "${identity}" "${SCRIPT_DIR}/${APP_BUNDLE}"
 
     echo "==> Done: ${SCRIPT_DIR}/${APP_BUNDLE}"
     du -sh "${SCRIPT_DIR}/${APP_BUNDLE}"

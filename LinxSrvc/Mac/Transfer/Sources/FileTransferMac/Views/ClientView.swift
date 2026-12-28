@@ -260,12 +260,12 @@ private extension ClientView {
     func connect() {
         guard !core.targetIP.trimmingCharacters(in: .whitespaces).isEmpty else {
             core.status.client = "Enter the target IP first"
-            core.appendLog("ERROR: \(core.status.client)")
+            core.appendLog(core.status.client, level: .error)
             return
         }
         guard let port = UInt16(core.targetPort), port > 0 else {
             core.status.client = "Invalid port number: \(core.targetPort)"
-            core.appendLog("ERROR: \(core.status.client)")
+            core.appendLog(core.status.client, level: .error)
             return
         }
         core.connect(to: core.targetIP, port: port)

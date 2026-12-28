@@ -244,10 +244,18 @@ struct LogConsole: View {
     }
 
     private func logColor(_ msg: String) -> Color {
-        if msg.contains("[ERROR]") || msg.contains("ERROR") { return .red }
-        if msg.contains("[WARN]")  || msg.contains("fail") || msg.contains("cancel") { return .orange }
-        if msg.contains("complete") || msg.contains("connected") || msg.contains("started") { return .green }
-        if msg.contains("[DEBUG]") { return .purple }
+        if msg.contains("[ERROR]") { return .red }
+        if msg.contains("[WARN]") { return .orange }
+        if msg.contains("[DEBUG]") { return .secondary }
+        if msg.contains("[INFO]") {
+            let lower = msg.lowercased()
+            if lower.contains("start") || lower.contains("listening")
+                || lower.contains("connect:") || lower.contains("connected-to")
+                || lower.contains("complete") {
+                return .green
+            }
+            return .blue
+        }
         return .secondary
     }
 }

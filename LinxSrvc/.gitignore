@@ -18,7 +18,8 @@ kos
 *.a
 *.so
 *.so.*
-*.d
+*.d*
+*.swift*
 
 # Kernel module artifacts
 *.ko

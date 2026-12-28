@@ -505,6 +505,9 @@ def _parse_sessions(files, args, ocr_lang: str, ocr_engine: str):
         for msg in msgs:
             speakers[msg.speaker] = speakers.get(msg.speaker, 0) + 1
         session = normalize(msgs, me_names, drop_noise=not args.keep_noise)
+        if (len(session) < 2 or len({msg.role for msg in session}) < 2) and me_names:
+            # --me 未覆盖本文件说话人时，按本文件内的发言者推断身份
+            session = normalize(msgs, [], drop_noise=not args.keep_noise)
         if len(session) < 2 or len({msg.role for msg in session}) < 2:
             # 合并转发截图常有多个昵称，没指定 --me 时全部归入一方会配对失败
             label_speakers = {msg.speaker for msg in msgs}
